@@ -106,9 +106,18 @@ cabal test hevm:test:test --test-options='-p /frame/' --test-show-details=direct
 The 18 signing cases include nonce keys in the digest. The host does not enforce keyed nonces.
 Without the environment variables the external fixture checks are omitted.
 
-To check the fee budget cases, generate the Bogota state fixtures with
+To check transaction validity and fees, generate the Bogota fixtures with
 [execution-specs](https://github.com/ethereum/execution-specs/tree/0e5e8db25af8371453444d6c8778966a47d219b0).
-Generate all of `test_fee_budget.py`. The extractor checks the six file
+The transaction checks compare 78 admission decisions. For accepted envelopes
+they also check the sender, intrinsic gas and transaction hash. They do not
+compare rejection categories.
+
+```sh
+tools/frame-transaction-vectors "$fixtures/transaction_tests/for_bogota/bogota/eip8141_frame_transactions" > transactions.txt
+export HEVM_TRANSACTION_VECTORS="$PWD/transactions.txt"
+```
+
+For the fee cases generate all of `test_fee_budget.py`. The extractor checks the six file
 digests. The tests check payment eligibility in 28 cases and use the 22
 successful cases' frame receipts to compute the gas and final balances.
 One funded case fails later in execution, outside this fee check.

@@ -1435,9 +1435,13 @@ validFrameContext context =
   V.length frames <= 64 && case frames V.!? context.currentFrameIndex of
     Nothing -> False
     Just FrameInfo{frameInput = ProofInput _} -> False
-    Just _ -> valid True False (V.toList frames)
+    Just _ -> validFrameList context.verifyOnlyApproval (V.toList frames)
   where
     frames = context.transactionFrames
+
+validFrameList :: Bool -> [FrameInfo] -> Bool
+validFrameList verifyOnly = valid True False
+  where
     valid _ inBatch [] = not inBatch
     valid proofPrefix inBatch (info:rest) =
       let approval = info.frameFlags .&. 3 /= 0
@@ -1453,7 +1457,7 @@ validFrameContext context =
             ProofInput _ -> True
             _ -> False
       in info.frameFlags < 8 && validMode
-         && not (context.verifyOnlyApproval && approval && not verify)
+         && not (verifyOnly && approval && not verify)
          && not ((inBatch || batchNext) && (approval || verify))
          && valid nextPrefix batchNext rest
 

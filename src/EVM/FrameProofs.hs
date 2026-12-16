@@ -1,21 +1,26 @@
 -- | Proof resolution for the paired wide-signing drafts (EIPs #12931 and
 -- #12932). The caller supplies the leanSPHINCS verifier and the decoded
 -- envelope. Fee, nonce and account admission belong to the transaction host.
-module EVM.FrameProofs (resolveWideProofs, wideSigningHash, ClaimFormat(..), FrameBudget(..), FrameSettlement(..), frameBudget, settleFrames, applyFrameSettlement) where
+module EVM.FrameProofs
+  ( resolveWideProofs, wideSigningHash, ClaimFormat(..)
+  , FrameBudget(..), FrameSettlement(..), frameBudget, settleFrames
+  , applyFrameSettlement, validateFrameTransaction
+  ) where
 
 import Control.Monad (guard)
+import Data.Bits (testBit)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.Map.Strict qualified as Map
 import Data.Set qualified as Set
-import EVM (emptyContract)
+import EVM (emptyContract, validFrameList)
 import EVM.Keccak.Digest (frameSigningHash)
 import EVM.RLP (RLP(..), rlpencode, rlpWord256)
 import EVM.Sign (ecrec)
 import EVM.Types
   ( Addr, Block(..), TransactionFrameContext(..), Contract(..), Env(..), EType(EAddr), Expr(Lit, LitAddr)
   , FrameApproval(..), FrameInfo(..), FrameInput(..), SubState(..), TxState(..)
-  , VM(..), VMType(Concrete), VerifiedClaims(..), W256, fromBE, truncateToAddr, word
+  , VM(..), VMType(Concrete), VerifiedClaims(..), W256, fromBE, keccakBytes, truncateToAddr, word
   )
 import Witch (into)
 
@@ -135,21 +140,77 @@ frameBudget format baseFee blobFee (List [_, List [], _, BS sender, List frames,
   guard (BS.length sender == 20 && not (null frames) && length frames <= 64)
   guard (canonical 32 cap && canonical 32 tip)
   blobPrice <- if null blobs then pure 0 else toInteger <$> blobFee
-  let addr = truncateToAddr (word sender)
-  (metadata, charges) <- unzip <$> mapM (decodeBudgetFrame format addr) frames
-  let execution = 12000 + sum charges
-      byteFloor = 12000 + 64 * sum (map (toInteger . BS.length . rlpencode) frames)
-      gas = max execution byteFloor + sum (map (\f -> toInteger f.frameStateGasLimit) metadata)
-      blobCharge = 131072 * toInteger (length blobs) * blobPrice
+  (metadata, fixed, byteFloor, gas) <- measureFrames format (truncateToAddr (word sender)) frames
+  let blobCharge = 131072 * toInteger (length blobs) * blobPrice
       required = gas * toInteger baseFee + blobCharge
       limit = fromBE cap :: Integer
   guard (required <= limit)
   -- The product can exceed 256 bits before applying the fee cap.
   let priority = min (limit - required) (gas * fromBE tip)
-      fixed = execution - sum (map (\f -> toInteger f.frameExecutionGasLimit) metadata)
   pure (FrameBudget metadata (fromInteger (required + priority)) (baseFee + fromInteger (priority `div` gas))
     fixed byteFloor (toInteger baseFee) blobCharge (fromBE tip))
 frameBudget _ _ _ _ = Nothing
+
+-- | The standard gas limit and the calldata floor are independent.
+-- Only execution is subject to the transaction cap.
+measureFrames :: ClaimFormat -> Addr -> [RLP] -> Maybe ([FrameInfo], Integer, Integer, Integer)
+measureFrames format sender frames = do
+  guard (not (null frames) && length frames <= 64)
+  (metadata, charges) <- unzip <$> mapM (decodeBudgetFrame format sender) frames
+  let execution = 12000 + sum charges
+      byteFloor = 12000 + 64 * sum (map (toInteger . BS.length . rlpencode) frames)
+      grant = sum (map (\f -> toInteger f.frameExecutionGasLimit) metadata)
+      reservation = sum (map (\f -> toInteger f.frameStateGasLimit) metadata)
+      capped = max execution byteFloor
+  guard (grant + reservation < 2 ^ (64 :: Int) && capped <= 16777216)
+  pure (metadata, execution - grant, byteFloor, capped + reservation)
+
+-- | Check an unkeyed envelope before proof execution or block admission.
+-- Return the sender, intrinsic execution gas and proof-bound identifier.
+validateFrameTransaction :: ClaimFormat -> Bool -> RLP -> Maybe (Addr, Integer, ByteString)
+validateFrameTransaction format verifyOnly
+    (List [chain@(BS cid), List [], nonce@(BS n), BS sender, List frames,
+           fees@(List [BS cap, BS tip]), List blobs]) = do
+  guard (canonical 8 cid && canonical 8 n && (fromBE n :: Integer) < 0xffffffffffffffff)
+  guard (BS.length sender == 20 && canonical 32 cap && canonical 32 tip)
+  let validBlob (BS bytes) = BS.length bytes == 32 && BS.head bytes == 1
+      validBlob _ = False
+      addr = truncateToAddr (word sender)
+      expiry (List [BS "\x01", _, BS target, _, _, _]) =
+        BS.length target == 20 && word target == 0x81413f0cf12e9b6a49b1d0439e081c577d57ffff
+      expiry _ = False
+  guard (length blobs <= 6 && all validBlob blobs)
+  (metadata, fixed, _, _) <- measureFrames format addr frames
+  guard (validFrameList verifyOnly metadata)
+  guard (all (\f -> not (testBit f.frameFlags 1) || f.resolvedTarget == addr) metadata)
+  case filter expiry frames of
+    [] -> pure ()
+    [List [_, BS "", _, List [_, BS ""], _, BS payload]] -> guard (BS.length payload == 8)
+    _ -> Nothing
+  let commit (List [mode@(BS "\x03"), flags, target, limits, value, BS payload]) = do
+        (key, size) <- claimPrefix format payload
+        guard (BS.any (/= 0) key)
+        let (claim, proof) = BS.splitAt size payload
+            elided = List [BS claim, rlpWord256 (fromIntegral (BS.length proof))]
+        pure (List [mode, flags, target, limits, value, elided], keccakBytes proof)
+      commit other = Just (other, mempty)
+  (committed, hashes) <- unzip <$> mapM commit frames
+  let signed = List [chain, List [], nonce, BS sender, List committed, fees, List blobs]
+      digest = keccakBytes (BS.cons 6 (rlpencode signed))
+      witness = keccakBytes (mconcat hashes)
+  pure (addr, fixed, keccakBytes (BS.cons 6 (rlpencode (List [BS digest, BS witness]))))
+validateFrameTransaction _ _ _ = Nothing
+
+claimPrefix :: ClaimFormat -> ByteString -> Maybe (ByteString, Int)
+claimPrefix FixedClaim payload = do
+  guard (BS.length payload >= 64)
+  pure (BS.take 32 payload, 64)
+claimPrefix VariableClaim payload = do
+  let lengths = BS.take 2 payload
+  guard (BS.length lengths == 2 && BS.all (\x -> x >= 32 && x <= 64) lengths)
+  let size = 2 + sum (map fromIntegral (BS.unpack lengths))
+  guard (BS.length payload >= size)
+  pure (BS.take (fromIntegral (BS.head lengths)) (BS.drop 2 payload), size)
 
 canonical :: Int -> ByteString -> Bool
 canonical width b = BS.length b <= width && (BS.null b || BS.head b /= 0)
@@ -166,13 +227,7 @@ decodeBudgetFrame format sender (List [BS mode, BS flags, BS target, List [BS ex
     "\x01" -> pure (VerifyInput payload, size)
     "\x02" -> pure (SenderInput payload, size)
     "\x03" -> do
-      n <- case format of
-        FixedClaim -> pure 64
-        VariableClaim -> do
-          let lengths = BS.take 2 payload
-          guard (size >= 2 && BS.all (\x -> x >= 32 && x <= 64) lengths)
-          pure (2 + sum (map fromIntegral (BS.unpack lengths)))
-      guard (n <= size)
+      (_, n) <- claimPrefix format payload
       pure (ProofInput (fromIntegral size), n)
     _ -> Nothing
   let metadata = FrameInfo addr (fromBE exec) (fromBE state) (fromBE flags) (word value) input Nothing

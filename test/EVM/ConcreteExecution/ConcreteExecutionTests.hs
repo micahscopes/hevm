@@ -31,7 +31,7 @@ import EVM.Effects qualified as Effects
 import EVM.Exec (vmForEthrunCreation)
 import EVM.Expr (maybeLitByteSimp)
 import EVM.Fetch qualified as Fetch
-import EVM.FrameProofs (resolveWideProofs, wideSigningHash, ClaimFormat(..), FrameBudget(..), FrameSettlement(..), frameBudget, settleFrames, applyFrameSettlement)
+import EVM.FrameProofs (resolveWideProofs, wideSigningHash, ClaimFormat(..), FrameBudget(..), FrameSettlement(..), frameBudget, settleFrames, applyFrameSettlement, validateFrameTransaction)
 import EVM.RLP qualified as RLP
 import EVM.Precompiled (execute)
 import EVM.Solidity (solcRuntime)
@@ -267,6 +267,34 @@ tests = testGroup "Concrete execution tests"
           [label, raw, expected] <- pure (C8.words row)
           Just (6, payload) <- pure (BS.uncons (hex raw))
           assertEqual (C8.unpack label) (Just (hex expected)) (RLP.rlpdecode payload >>= wideSigningHash)
+  , testCase "frame chain ID and approval boundaries" $ do
+      let empty = RLP.BS mempty
+          nil = RLP.List []
+          sender = RLP.BS (BS.replicate 20 1)
+          envelope cid = RLP.List
+            [ RLP.rlpWord256 cid, nil, empty, sender
+            , RLP.List [RLP.List [empty, RLP.rlpWord256 3, empty, RLP.List [empty, empty], empty, empty]]
+            , RLP.List [empty, empty], nil
+            ]
+          validate = validateFrameTransaction FixedClaim
+          lastId = 0xffffffffffffffff
+      Just _ <- pure (validate False (envelope lastId))
+      Nothing <- pure (validate False (envelope (lastId + 1)))
+      Nothing <- pure (validate True (envelope lastId))
+      pure ()
+  , testCase "frame static resolution from execution specs when configured" $ do
+      vectors <- lookupEnv "HEVM_TRANSACTION_VECTORS"
+      forM_ vectors $ \file -> do
+        rows <- C8.lines <$> BS.readFile file
+        assertEqual "transaction cases" 78 (length rows)
+        forM_ rows $ \row -> do
+          [label,raw,expected,sender,gas,digest] <- pure (C8.words row)
+          Just (6, payload) <- pure (BS.uncons (hex raw))
+          let actual = RLP.rlpdecode payload >>= validateFrameTransaction FixedClaim False
+              wanted = if expected == "valid"
+                then Just (truncateToAddr (word (hex sender)), toInteger (word (hex gas)), hex digest)
+                else Nothing
+          assertEqual (C8.unpack label) wanted actual
   , testCase "frame fee resolution from execution specs when configured" $ do
       vectors <- lookupEnv "HEVM_FEE_VECTORS"
       forM_ vectors $ \file -> do
