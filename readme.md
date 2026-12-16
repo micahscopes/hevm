@@ -77,7 +77,7 @@ For the [mixed signature fixture](https://github.com/ethereum/EIPs/blob/ee55b436
 `EVM.FrameProofs.resolveWideProofs` takes an unkeyed RLP envelope and a
 leanSPHINCS verifier. It derives the 40-byte digest, verifies secp256k1 and
 checks the second proof through the supplied verifier. The companion
-`wideFrameBudget` decodes frame metadata and computes the maximum escrow
+`frameBudget` decodes frame metadata and computes escrow and gas price
 from the envelope and block fees. Admission, scheduling and settlement still
 belong to the host.
 
@@ -103,3 +103,15 @@ cabal test hevm:test:test --test-options='-p /frame/' --test-show-details=direct
 
 The 18 signing cases include nonce keys in the digest. The host does not enforce keyed nonces.
 Without the environment variables the external fixture checks are omitted.
+
+To check the overflow cases, generate the Bogota state fixtures with
+[execution-specs](https://github.com/ethereum/execution-specs/tree/0e5e8db25af8371453444d6c8778966a47d219b0).
+Select `test_tip_products_beyond_256_bits` in `test_fee_budget.py`. Pass the
+resulting state test file to the extractor. The three cases compare escrow
+and gas price with values stored by the fixture contract.
+
+```sh
+tools/frame-fee-vectors "$fixtures/state_tests/for_bogota/bogota/eip8141_frame_transactions/fee_budget/tip_products_beyond_256_bits.json" > fee.txt
+export HEVM_FEE_VECTORS="$PWD/fee.txt"
+cabal test hevm:test:test --test-options='-p /resolution/' --test-show-details=direct
+```

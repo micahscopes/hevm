@@ -31,7 +31,7 @@ import EVM.Effects qualified as Effects
 import EVM.Exec (vmForEthrunCreation)
 import EVM.Expr (maybeLitByteSimp)
 import EVM.Fetch qualified as Fetch
-import EVM.FrameProofs (resolveWideProofs, wideSigningHash, wideFrameBudget)
+import EVM.FrameProofs (resolveWideProofs, wideSigningHash, ClaimFormat(..), frameBudget)
 import EVM.RLP qualified as RLP
 import EVM.Precompiled (execute)
 import EVM.Solidity (solcRuntime)
@@ -267,6 +267,20 @@ tests = testGroup "Concrete execution tests"
           [label, raw, expected] <- pure (C8.words row)
           Just (6, payload) <- pure (BS.uncons (hex raw))
           assertEqual (C8.unpack label) (Just (hex expected)) (RLP.rlpdecode payload >>= wideSigningHash)
+  , testCase "frame fee resolution from execution specs when configured" $ do
+      vectors <- lookupEnv "HEVM_FEE_VECTORS"
+      forM_ vectors $ \file -> do
+        rows <- C8.lines <$> BS.readFile file
+        assertEqual "tip product cases" 3 (length rows)
+        forM_ rows $ \row -> do
+          [raw, base, expectedCost, expectedPrice] <- pure (map hex (C8.words row))
+          Just (6, payload) <- pure (BS.uncons raw)
+          Just envelope <- pure (RLP.rlpdecode payload)
+          Just (_, cost, price) <- pure (frameBudget FixedClaim (word base) Nothing envelope)
+          assertEqual "escrow" (word expectedCost) cost
+          assertEqual "gas price" (word expectedPrice) price
+          Nothing <- pure (frameBudget VariableClaim (word base) Nothing envelope)
+          pure ()
   , testCase "frame payment resolution caps oversized tips" $ do
       let empty = RLP.BS mempty
           nil = RLP.List []
@@ -276,7 +290,7 @@ tests = testGroup "Concrete execution tests"
           budget cap tip blobs price =
             let fees = RLP.List [RLP.rlpWord256 cap, RLP.rlpWord256 tip]
                 envelope = RLP.List [empty,nil,empty,sender,RLP.List [frame],fees,blobs]
-            in snd <$> wideFrameBudget 2 price envelope
+            in (\(_, cost, _) -> cost) <$> frameBudget VariableClaim 2 price envelope
           blob = RLP.List [RLP.BS (BS.replicate 32 1)]
       assertEqual "execution and state gas" (Just (22480 * 5)) (budget 200000 3 nil Nothing)
       assertEqual "tip cap" (Just 200000) (budget 200000 maxBound nil Nothing)
@@ -313,7 +327,8 @@ tests = testGroup "Concrete execution tests"
               altered = take idx frames <> [change (frames !! idx)] <> drop (idx + 1) frames
           refused <- resolveWideProofs checkSphincs (RLP.List [chain,keys,nonce,senderField,RLP.List altered,fees,blobs])
           assertBool "tampered proof" (isNothing refused)
-        Just (metadata, cost) <- pure (wideFrameBudget 0 Nothing envelope)
+        Just (metadata, cost, price) <- pure (frameBudget VariableClaim 0 Nothing envelope)
+        assertEqual "priority price" 1000000000 price
         assertEqual "calldata floor binds" ((12000 + 64 * 0x1bb9) * 1000000000) cost
         let addr = truncateToAddr (word sender)
             contractAt runtime = initialContract (RuntimeCode (ConcreteRuntimeCode runtime))
