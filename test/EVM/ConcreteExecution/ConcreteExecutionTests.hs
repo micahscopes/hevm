@@ -31,7 +31,7 @@ import EVM.Effects qualified as Effects
 import EVM.Exec (vmForEthrunCreation)
 import EVM.Expr (maybeLitByteSimp)
 import EVM.Fetch qualified as Fetch
-import EVM.FrameProofs (resolveWideProofs)
+import EVM.FrameProofs (resolveWideProofs, wideSigningHash)
 import EVM.RLP qualified as RLP
 import EVM.Precompiled (execute)
 import EVM.Solidity (solcRuntime)
@@ -258,6 +258,15 @@ tests = testGroup "Concrete execution tests"
           signingHash = 0x3cde9d5eea3a052b4ad849a32c94c9f169778df2d0a101e232716b49d662d2fd
       runAccount signingHash 1
       runAccount (signingHash `xor` 1) 0
+  , testCase "frame wide signing vectors when configured" $ do
+      vectors <- lookupEnv "HEVM_WIDE_VECTORS"
+      forM_ vectors $ \file -> do
+        rows <- C8.lines <$> BS.readFile file
+        assertEqual "wide signing vector count" 18 (length rows)
+        forM_ rows $ \row -> do
+          [label, raw, expected] <- pure (C8.words row)
+          Just (6, payload) <- pure (BS.uncons (hex raw))
+          assertEqual (C8.unpack label) (Just (hex expected)) (RLP.rlpdecode payload >>= wideSigningHash)
   , testCase "frame mixed proof resolution and account approval when configured" $ do
       mixed <- lookupEnv "HEVM_MIXED_VECTOR"
       forM_ mixed $ \file -> do

@@ -1,7 +1,7 @@
 -- | Proof resolution for the paired wide-signing drafts (EIPs #12931 and
 -- #12932). The caller supplies the leanSPHINCS verifier and the decoded
 -- envelope. Fee, nonce and account admission belong to the transaction host.
-module EVM.FrameProofs (resolveWideProofs) where
+module EVM.FrameProofs (resolveWideProofs, wideSigningHash) where
 
 import Control.Monad (guard)
 import Data.ByteString (ByteString)
@@ -20,7 +20,7 @@ data Proof = Proof Addr W256 ByteString ByteString ByteString
 resolveWideProofs :: Monad m
   => (ByteString -> ByteString -> ByteString -> m Bool)
   -> RLP -> m (Maybe (ByteString, ByteString, VerifiedClaims))
-resolveWideProofs verify envelope = case prepare envelope of
+resolveWideProofs verify envelope = case prepare False envelope of
   Nothing -> pure Nothing
   Just (preimage, digest, proofs) -> go digest proofs Set.empty
     where
@@ -46,18 +46,26 @@ validSecp key message sig =
     s = word (BS.drop 33 sig)
     n = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141
 
-prepare :: RLP -> Maybe (ByteString, ByteString, [Proof])
-prepare (List [chain, List [], nonce, sender, List frames, fees, blobs]) = do
+-- | Commit to the nonce keys when present. This computes a digest only.
+-- Proof resolution remains restricted to the unkeyed transaction format.
+wideSigningHash :: RLP -> Maybe ByteString
+wideSigningHash envelope = do
+  (_, digest, _) <- prepare True envelope
+  pure digest
+
+prepare :: Bool -> RLP -> Maybe (ByteString, ByteString, [Proof])
+prepare allowKeys (List [chain, List keys, nonce, sender, List frames, fees, blobs]) = do
+  guard (allowKeys || null keys)
   let (prefix, body) = span isProof frames
   guard (length frames <= 64 && not (null body) && not (any isProof body))
   (elided, proofs) <- unzip <$> mapM elide prefix
-  let preimage = BS.cons 6 (rlpencode (List [chain, List [], nonce, sender, List (elided <> body), fees, blobs]))
+  let preimage = BS.cons 6 (rlpencode (List [chain, List keys, nonce, sender, List (elided <> body), fees, blobs]))
   digest <- frameSigningHash preimage
   pure (preimage, digest, proofs)
   where
     isProof (List (BS "\x03" : _)) = True
     isProof _ = False
-prepare _ = Nothing
+prepare _ _ = Nothing
 
 elide :: RLP -> Maybe (RLP, Proof)
 elide (List [mode, BS "", BS target, List [BS gas, BS ""], BS "", BS payload]) = do

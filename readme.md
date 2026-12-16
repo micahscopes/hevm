@@ -88,6 +88,11 @@ pragma for local Solidity 0.8.x builds.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/ethereum/EIPs/ee55b43689c992616afdf5c4f83bf369ebd63d88/assets/eip-8141/mixed-signatures.json -o mixed-signatures.json
+for n in 8141 8250; do
+    curl -fsSL "https://raw.githubusercontent.com/ethereum/EIPs/3930777c446a076a55a6c792e18e6db9c5dfd8a6/assets/eip-$n/transaction-hash-vectors.json" -o "$n.json"
+done
+tools/frame-wide-vectors 8141.json 8250.json > wide.txt
+export HEVM_WIDE_VECTORS="$PWD/wide.txt"
 tools/frame-sphincs-vectors "$sphincs" > sphincs.txt
 tools/frame-mixed-vector mixed-signatures.json "$fevm" > mixed.txt
 export HEVM_SPHINCS_VECTORS="$PWD/sphincs.txt"
@@ -95,4 +100,5 @@ export HEVM_MIXED_VECTOR="$PWD/mixed.txt"
 cabal test hevm:test:test --test-options='-p /frame/' --test-show-details=direct
 ```
 
+The 18 signing cases include nonce keys in the digest. The host does not enforce keyed nonces.
 Without the environment variables the external fixture checks are omitted.
