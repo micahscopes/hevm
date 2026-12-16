@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Usage: tools/frame-sphincs-vectors path/to/lean-sphincs > vectors
+# Set HEVM_SPHINCS_VECTORS to the absolute output path for the concrete tests.
+# ethereum/lean-sphincs 27c690a43fef4df2077002ab50bbbd0fd5c79f49
+set -euo pipefail
+cd "$1/evm"
+sha256sum --check --status <<'HASH'
+756e1eda78267330c10b4312d7d25c98352b8e0292a7e00ce87b10313330e708  src/LeanSphincs.sol
+b2164bb9356582df576a12c7a04f98b29e17da8577120bf967eeec28b377abc5  test/LeanSphincs.t.sol
+HASH
+# Allow an installed 0.8.x compiler. Only the exact version pragma changes.
+sed 's/pragma solidity 0.8.39;/pragma solidity ^0.8.24;/' src/LeanSphincs.sol |
+  solc --via-ir --optimize --optimize-runs 1000000 --evm-version cancun --combined-json bin-runtime - |
+  jq -er '.contracts["<stdin>:LeanSphincs"]["bin-runtime"] | select(length > 0)'
+# verify(bytes32,bytes32,bytes32,bytes32,bytes), dynamic offset 160.
+awk '
+/function test_python_/ {name = $2; sub(/[(][)]$/, "", name)}
+/^        (check[(]"|refused[(]abi.encodeCall.*0x)/ {
+  good = $1 ~ /^check/
+  sub(/^[^,]*, /, "")
+  gsub(/[(), ]|0x/, "")
+  words = $0
+  getline
+  split($0, fields, "\"")
+  sig = fields[2]
+  if (length(words) != 256 || length(sig) != 13544) exit 1
+  printf "%s %d f2fd7e98%s%064x%064x%s%024d\n", name, good, words, 160, 6772, sig, 0
+  count++
+}
+END {if (count != 37) exit 1}
+' test/LeanSphincs.t.sol

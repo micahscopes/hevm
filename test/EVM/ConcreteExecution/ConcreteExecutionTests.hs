@@ -9,6 +9,8 @@ import Control.Monad.State.Strict (execStateT, liftIO)
 import Data.Bits (bit, xor)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
+import Data.ByteString.Char8 qualified as C8
+import System.Environment (lookupEnv)
 import Data.Functor ((<&>))
 import Data.Maybe (fromMaybe, isNothing, mapMaybe)
 import Data.Map qualified as Map
@@ -18,6 +20,7 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Tree (flatten)
 import Data.Vector qualified as V
+import Data.Word (Word64)
 import Witch (into, unsafeInto)
 
 import EVM.ABI
@@ -77,13 +80,16 @@ frameWithClaims claims parameters = TransactionFrameContext claims parameters
   (V.singleton (FrameInfo 0 0 0 0 0 (VerifyInput mempty) Nothing)) 0 False
 
 runFrameCode :: Maybe TransactionFrameContext -> ByteString -> ByteString -> IO (VM Concrete)
-runFrameCode context input code = do
+runFrameCode = runFrameCodeWithGas 1000
+
+runFrameCodeWithGas :: Word64 -> Maybe TransactionFrameContext -> ByteString -> ByteString -> IO (VM Concrete)
+runFrameCodeWithGas limit context input code = do
   let contractWithCode = initialContract (RuntimeCode (ConcreteRuntimeCode code))
   start <- stToIO $ makeVm $ (defaultVMOpts :: VMOpts Concrete)
     { contract = contractWithCode
     , calldata = (ConcreteBuf input, [])
     , frameContext = context
-    , gas = toGas 1000
+    , gas = toGas limit
     }
   Effects.runApp $ EVM.Stepper.interpret Fetch.noRpcConcreteFetcher (initTx start)
     EVM.Stepper.runFully
@@ -146,6 +152,22 @@ tests = testGroup "Concrete execution tests"
         case badSelector.result of
           Just (VMFailure (InvalidFrameParameter actual)) -> assertEqual "invalid selector" parameterId actual
           other -> assertFailure ("expected invalid TXPARAM selector, got " <> show other)
+  , testCase "frame leanSPHINCS bytecode vectors when configured" $ do
+      path <- lookupEnv "HEVM_SPHINCS_VECTORS"
+      forM_ path $ \file -> do
+        rows <- C8.lines <$> BS.readFile file
+        case rows of
+          runtime:cases | length cases == 37 -> do
+            let code = hex runtime
+            forM_ cases $ \row -> case C8.words row of
+              [label, expected, input] | expected == "0" || expected == "1" -> do
+                vm <- runFrameCodeWithGas 30000000 Nothing (hex input) code
+                case vm.result of
+                  Just (VMSuccess (ConcreteBuf actual)) ->
+                    assertEqual (C8.unpack label) (word256Bytes (if expected == "1" then 1 else 0)) actual
+                  other -> assertFailure (C8.unpack label <> show other)
+              _ -> assertFailure "invalid verifier vector"
+          _ -> assertFailure "expected runtime and 37 verifier vectors"
   , testCase "frame wide signing hash" $ do
       let prefix = 0x3cde9d5eea3a052b4ad849a32c94c9f169778df2d0a101e232716b49d662d2fd
           suffix = 0xfcc48bb28249abbe
