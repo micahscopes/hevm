@@ -76,8 +76,9 @@ escrow. A reverted call restores approval with the other substate fields.
 For the [mixed signature fixture](https://github.com/ethereum/EIPs/blob/ee55b43689c992616afdf5c4f83bf369ebd63d88/assets/eip-8141/mixed-signatures.json),
 `EVM.FrameProofs.resolveWideProofs` takes an unkeyed RLP envelope and a
 leanSPHINCS verifier. It derives the 40-byte digest, verifies secp256k1 and
-checks the second proof through the supplied verifier. This is a proof
-resolver. Transaction admission, frame scheduling and fee settlement still
+checks the second proof through the supplied verifier. The companion
+`wideFrameBudget` decodes frame metadata and computes the maximum escrow
+from the envelope and block fees. Admission, scheduling and settlement still
 belong to the host.
 
 The concrete tests can run the Solidity verifier and the same four compiled

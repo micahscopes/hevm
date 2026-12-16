@@ -1,7 +1,7 @@
 -- | Proof resolution for the paired wide-signing drafts (EIPs #12931 and
 -- #12932). The caller supplies the leanSPHINCS verifier and the decoded
 -- envelope. Fee, nonce and account admission belong to the transaction host.
-module EVM.FrameProofs (resolveWideProofs, wideSigningHash) where
+module EVM.FrameProofs (resolveWideProofs, wideSigningHash, wideFrameBudget) where
 
 import Control.Monad (guard)
 import Data.ByteString (ByteString)
@@ -10,7 +10,7 @@ import Data.Set qualified as Set
 import EVM.Keccak.Digest (frameSigningHash)
 import EVM.RLP (RLP(..), rlpencode, rlpWord256)
 import EVM.Sign (ecrec)
-import EVM.Types (Addr, VerifiedClaims(..), W256, fromBE, truncateToAddr, word)
+import EVM.Types (Addr, FrameInfo(..), FrameInput(..), VerifiedClaims(..), W256, fromBE, truncateToAddr, word)
 import Witch (into)
 
 data Proof = Proof Addr W256 ByteString ByteString ByteString
@@ -79,3 +79,51 @@ elide (List [mode, BS "", BS target, List [BS gas, BS ""], BS "", BS payload]) =
       fields = [mode, BS "", BS target, List [BS gas, BS ""], BS "", commitment]
   pure (List fields, Proof (truncateToAddr (word target)) (word gas) key message proof)
 elide _ = Nothing
+
+-- | Decode the unkeyed frame metadata and compute payment escrow. The
+-- transaction host supplies the block base fee and optional blob base fee.
+-- This is separate from proof verification and account admission.
+wideFrameBudget :: W256 -> Maybe W256 -> RLP -> Maybe ([FrameInfo], W256)
+wideFrameBudget baseFee blobFee (List [_, List [], _, BS sender, List frames, List [BS cap, BS tip], List blobs]) = do
+  guard (BS.length sender == 20 && not (null frames) && length frames <= 64)
+  guard (canonical 32 cap && canonical 32 tip)
+  blobPrice <- if null blobs then pure 0 else toInteger <$> blobFee
+  let addr = truncateToAddr (word sender)
+  (metadata, charges) <- unzip <$> mapM (decodeBudgetFrame addr) frames
+  let execution = 12000 + sum charges
+      byteFloor = 12000 + 64 * sum (map (toInteger . BS.length . rlpencode) frames)
+      gas = max execution byteFloor + sum (map (\f -> toInteger f.frameStateGasLimit) metadata)
+      required = gas * toInteger baseFee + 131072 * toInteger (length blobs) * blobPrice
+      limit = fromBE cap :: Integer
+  guard (required <= limit)
+  -- The product can exceed 256 bits before applying the fee cap.
+  pure (metadata, fromInteger (min limit (required + gas * fromBE tip)))
+wideFrameBudget _ _ _ = Nothing
+
+canonical :: Int -> ByteString -> Bool
+canonical width b = BS.length b <= width && (BS.null b || BS.head b /= 0)
+
+decodeBudgetFrame :: Addr -> RLP -> Maybe (FrameInfo, Integer)
+decodeBudgetFrame sender (List [BS mode, BS flags, BS target, List [BS exec, BS state], BS value, BS payload]) = do
+  guard (canonical 8 exec && canonical 8 state && canonical 32 value)
+  guard (canonical 1 flags && fromBE flags <= (7 :: Integer))
+  guard (BS.null target || BS.length target == 20)
+  let addr = if BS.null target then sender else truncateToAddr (word target)
+      size = BS.length payload
+  (input, ordinary) <- case mode of
+    "" -> pure (DefaultInput payload, size)
+    "\x01" -> pure (VerifyInput payload, size)
+    "\x02" -> pure (SenderInput payload, size)
+    "\x03" -> do
+      guard (size >= 2)
+      let lengths = BS.take 2 payload
+          n = 2 + sum (map fromIntegral (BS.unpack lengths))
+      guard (BS.all (\x -> x >= 32 && x <= 64) lengths && n <= size)
+      pure (ProofInput (fromIntegral size), n)
+    _ -> Nothing
+  let metadata = FrameInfo addr (fromBE exec) (fromBE state) (fromBE flags) (word value) input Nothing
+      transfer = if addr /= sender && not (BS.null value) then 6000 else 0
+      -- Zero bytes in witness data still cost four tokens.
+      dataCost = 16 * toInteger size - 12 * toInteger (BS.count 0 (BS.take ordinary payload))
+  pure (metadata, 475 + transfer + dataCost + fromBE exec)
+decodeBudgetFrame _ _ = Nothing

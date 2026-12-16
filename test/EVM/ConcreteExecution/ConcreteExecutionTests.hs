@@ -31,7 +31,7 @@ import EVM.Effects qualified as Effects
 import EVM.Exec (vmForEthrunCreation)
 import EVM.Expr (maybeLitByteSimp)
 import EVM.Fetch qualified as Fetch
-import EVM.FrameProofs (resolveWideProofs, wideSigningHash)
+import EVM.FrameProofs (resolveWideProofs, wideSigningHash, wideFrameBudget)
 import EVM.RLP qualified as RLP
 import EVM.Precompiled (execute)
 import EVM.Solidity (solcRuntime)
@@ -267,6 +267,22 @@ tests = testGroup "Concrete execution tests"
           [label, raw, expected] <- pure (C8.words row)
           Just (6, payload) <- pure (BS.uncons (hex raw))
           assertEqual (C8.unpack label) (Just (hex expected)) (RLP.rlpdecode payload >>= wideSigningHash)
+  , testCase "frame payment resolution caps oversized tips" $ do
+      let empty = RLP.BS mempty
+          nil = RLP.List []
+          sender = RLP.BS (BS.replicate 20 1)
+          limits = RLP.List [RLP.rlpWord256 10000, RLP.rlpWord256 5]
+          frame = RLP.List [empty,empty,empty,limits,empty,empty]
+          budget cap tip blobs price =
+            let fees = RLP.List [RLP.rlpWord256 cap, RLP.rlpWord256 tip]
+                envelope = RLP.List [empty,nil,empty,sender,RLP.List [frame],fees,blobs]
+            in snd <$> wideFrameBudget 2 price envelope
+          blob = RLP.List [RLP.BS (BS.replicate 32 1)]
+      assertEqual "execution and state gas" (Just (22480 * 5)) (budget 200000 3 nil Nothing)
+      assertEqual "tip cap" (Just 200000) (budget 200000 maxBound nil Nothing)
+      assertEqual "insufficient base payment" Nothing (budget 44959 0 nil Nothing)
+      assertEqual "missing blob fee" Nothing (budget 200000 0 blob Nothing)
+      assertEqual "blob payment" (Just (44960 + 131072)) (budget 200000 0 blob (Just 1))
   , testCase "frame mixed proof resolution and account approval when configured" $ do
       mixed <- lookupEnv "HEVM_MIXED_VECTOR"
       forM_ mixed $ \file -> do
@@ -297,19 +313,13 @@ tests = testGroup "Concrete execution tests"
               altered = take idx frames <> [change (frames !! idx)] <> drop (idx + 1) frames
           refused <- resolveWideProofs checkSphincs (RLP.List [chain,keys,nonce,senderField,RLP.List altered,fees,blobs])
           assertBool "tampered proof" (isNothing refused)
+        Just (metadata, cost) <- pure (wideFrameBudget 0 Nothing envelope)
+        assertEqual "calldata floor binds" ((12000 + 64 * 0x1bb9) * 1000000000) cost
         let addr = truncateToAddr (word sender)
-            -- For this fixture the frame byte floor dominates execution limits.
-            floorGas = 12000 + 64 * sum (map (BS.length . RLP.rlpencode) frames)
-            cost = unsafeInto floorGas * 1000000000
             contractAt runtime = initialContract (RuntimeCode (ConcreteRuntimeCode runtime))
             others = zip (map LitAddr [0x123456..0x123459]) (map contractAt [sonatina,fe,classic,coreQuery])
             params = Map.fromList [(2,word sender),(8,word (BS.take 32 digest))]
-            context = TransactionFrameContext verified params (V.fromList
-              [ FrameInfo 0x81a1 3100 0 0 0 (ProofInput 131) Nothing
-              , FrameInfo 0x81a3 23600 0 0 0 (ProofInput 6854) Nothing
-              , FrameInfo addr 60000 0 3 0 (VerifyInput mempty) Nothing
-              , FrameInfo 0x3333333333333333333333333333333333333333 30000 0 0 0 (SenderInput (hex "0102")) Nothing
-              ]) 2 False cost PendingApproval
+            context = TransactionFrameContext verified params (V.fromList metadata) 2 False cost PendingApproval
         initial <- stToIO $ makeVm $ (defaultVMOpts :: VMOpts Concrete)
           { contract = (contractAt code) { balance = Lit (10^ (18 :: Int)), nonce = Just 7 }
           , address = LitAddr addr, origin = LitAddr addr, otherContracts = others
