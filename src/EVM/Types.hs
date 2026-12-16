@@ -1034,7 +1034,7 @@ data FrameInfo = FrameInfo
   deriving (Show)
 
 -- | Metadata for the current transaction frame, shared with its nested calls.
-data FrameContext = FrameContext
+data TransactionFrameContext = TransactionFrameContext
   { verifiedClaims :: VerifiedClaims
   , txParameters :: Map W256 W256
   , transactionFrames :: V.Vector FrameInfo
@@ -1053,7 +1053,7 @@ data TxState = TxState
   , subState    :: SubState
   , isCreate    :: Bool
   , txReversion :: Map (Expr EAddr) Contract
-  , frameContext :: Maybe FrameContext
+  , frameContext :: Maybe TransactionFrameContext
   , txdataFloorGas :: Word64
   }
   deriving (Show)
@@ -1264,7 +1264,7 @@ data VMOpts (t :: VMType) = VMOpts
   , beaconRoot :: W256
   , parentHash :: W256      -- EIP-2935 parent block hash
   , txdataFloorGas :: Word64
-  , frameContext :: Maybe FrameContext
+  , frameContext :: Maybe TransactionFrameContext
   }
 
 deriving instance Show (VMOpts Symbolic)

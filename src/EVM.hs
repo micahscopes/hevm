@@ -890,39 +890,39 @@ exec1 conf = do
         OpTxparam -> case vm.tx.frameContext of
           Nothing -> vmError $ UnrecognizedOpcode 0xb0
           Just frame -> case stk of
-            param:xs -> burn g_base $ forceConcrete param "TXPARAM selector" $ \selector ->
-              let value = case selector of
+            Args1 param xs -> burn g_base $ forceConcrete param "TXPARAM selector" $ \parameterId ->
+              let value = case parameterId of
                     0x00 -> Just 0x06
                     0x10 | WideClaims _ suffix <- frame.verifiedClaims ->
                       (\prefix -> shiftL prefix 64 + into suffix) <$> Map.lookup 0x08 frame.txParameters
                     0x09 -> Just (unsafeInto (V.length frame.transactionFrames))
                     0x0a -> Just (unsafeInto frame.currentFrameIndex)
-                    _ | selector `elem` [0x01, 0x02, 0x03, 0x04, 0x07, 0x08, 0x0b] ->
-                          Map.lookup selector frame.txParameters
+                    _ | parameterId `elem` [0x01, 0x02, 0x03, 0x04, 0x07, 0x08, 0x0b] ->
+                          Map.lookup parameterId frame.txParameters
                       | otherwise -> Nothing
               in case value of
-                Nothing -> vmError $ InvalidFrameParameter selector
+                Nothing -> vmError $ InvalidFrameParameter parameterId
                 Just w -> do
                   next
-                  assign' (#state % #stack) (Lit w : xs)
+                  assign' (#state % #stack) (fromExprWord (Lit w) : xs)
             _ -> underrun
 
         OpFramedataload -> case vm.tx.frameContext of
           Nothing -> vmError $ UnrecognizedOpcode 0xb1
           Just frame -> case stk of
-            offset:index:xs -> burn g_verylow $
+            Args2 offset index xs -> burn g_verylow $
               forceConcrete index "FRAMEDATALOAD frame index" $ \i ->
                 case frameInfoAt frame i >>= frameReadableData . (.frameInput) of
                   Nothing -> vmError $ InvalidFrameParameter i
                   Just input -> forceConcrete offset "FRAMEDATALOAD byte offset" $ \off -> do
                     next
-                    assign' (#state % #stack) (Lit (paddedInputWord input off) : xs)
+                    assign' (#state % #stack) (fromExprWord (Lit (paddedInputWord input off)) : xs)
             _ -> underrun
 
         OpFramedatacopy -> case vm.tx.frameContext of
           Nothing -> vmError $ UnrecognizedOpcode 0xb2
           Just frame -> case stk of
-            dst:srcOffset:size:index:xs ->
+            Args4 dst srcOffset size index xs ->
               forceConcrete index "FRAMEDATACOPY frame index" $ \i ->
                 case frameInfoAt frame i >>= frameReadableData . (.frameInput) of
                   Nothing -> vmError $ InvalidFrameParameter i
@@ -935,13 +935,13 @@ exec1 conf = do
         OpFrameparam -> case vm.tx.frameContext of
           Nothing -> vmError $ UnrecognizedOpcode 0xb3
           Just frame -> case stk of
-            index:param:xs -> burn g_base $
-              forceConcrete2 (index, param) "FRAMEPARAM frame index and selector" $ \(i, selector) ->
-                case getFrameParameter frame i selector of
-                  Nothing -> vmError $ InvalidFrameParameter selector
+            Args2 index param xs -> burn g_base $
+              forceConcrete2 (index, param) "FRAMEPARAM frame index and selector" $ \(i, parameterId) ->
+                case getFrameParameter frame i parameterId of
+                  Nothing -> vmError $ InvalidFrameParameter parameterId
                   Just value -> do
                     next
-                    assign' (#state % #stack) (Lit value : xs)
+                    assign' (#state % #stack) (fromExprWord (Lit value) : xs)
             _ -> underrun
 
         OpHasclaim -> case vm.tx.frameContext of
@@ -950,7 +950,7 @@ exec1 conf = do
             Args3 verifier second third xs ->
               let pushResult found = do
                     next
-                    assign' (#state % #stack) (Lit (if found then 1 else 0) : xs)
+                    assign' (#state % #stack) (fromExprWord (Lit (if found then 1 else 0)) : xs)
                   checkBytes claims = burn g_verylow $
                     forceConcrete third "HASCLAIM claim length" $ \len ->
                       if len < 66 || len > 130 then pushResult False
@@ -1390,7 +1390,7 @@ paddedInputWord input offset = case toWord64 offset of
     word $ padRight 32 $ BS.take 32 $ BS.drop (fromIntegral start) input
   _ -> 0
 
-frameInfoAt :: FrameContext -> W256 -> Maybe FrameInfo
+frameInfoAt :: TransactionFrameContext -> W256 -> Maybe FrameInfo
 frameInfoAt frame index
   | index < unsafeInto (V.length frame.transactionFrames) =
       frame.transactionFrames V.!? unsafeInto index
@@ -1403,11 +1403,11 @@ frameReadableData = \case
   SenderInput input -> Just input
   ProofInput _ -> Nothing
 
-getFrameParameter :: FrameContext -> W256 -> W256 -> Maybe W256
-getFrameParameter frame index selector = do
+getFrameParameter :: TransactionFrameContext -> W256 -> W256 -> Maybe W256
+getFrameParameter frame index parameterId = do
   info <- frameInfoAt frame index
   let receipt = if index < unsafeInto frame.currentFrameIndex then info.frameReceipt else Nothing
-  case selector of
+  case parameterId of
     0x00 -> Just (into info.resolvedTarget)
     0x01 -> Just (into info.frameExecutionGasLimit)
     0x02 -> Just $ case info.frameInput of
@@ -1431,6 +1431,7 @@ getFrameParameter frame index selector = do
 validVariableClaim :: ByteString -> Bool
 validVariableClaim claim = case BS.unpack (BS.take 2 claim) of
   [k, m] -> k >= 32 && k <= 64 && m >= 32 && m <= 64 && BS.length claim == 2 + into k + into m
+    && BS.any (/= 0) (BS.take (into k) (BS.drop 2 claim))
   _ -> False
 
 transfer :: (VMOps t, ?conf::Config) => Expr EAddr -> Expr EAddr -> Expr EWord -> EVM t ()

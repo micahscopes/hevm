@@ -6,7 +6,7 @@ module EVM.ConcreteExecution.ConcreteExecutionTests (tests) where
 import Control.Monad (forM_)
 import Control.Monad.ST (stToIO)
 import Control.Monad.State.Strict (execStateT, liftIO)
-import Data.Bits (bit)
+import Data.Bits (bit, xor)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.Functor ((<&>))
@@ -72,14 +72,14 @@ executeSingleCall src name func args = setupAndRunCall src name func args EVM.St
 executeSingleCallVM :: SourceCode -> ContractName -> FunctionName -> Args -> IO (VM Concrete)
 executeSingleCallVM src name func args = setupAndRunCall src name func args EVM.Stepper.runFully
 
-frameWithClaims :: VerifiedClaims -> Map.Map W256 W256 -> FrameContext
-frameWithClaims claims parameters = FrameContext claims parameters
+frameWithClaims :: VerifiedClaims -> Map.Map W256 W256 -> TransactionFrameContext
+frameWithClaims claims parameters = TransactionFrameContext claims parameters
   (V.singleton (FrameInfo 0 0 0 0 0 (VerifyInput mempty) Nothing)) 0
 
-runFrameCode :: Maybe FrameContext -> ByteString -> ByteString -> IO (VM Concrete)
+runFrameCode :: Maybe TransactionFrameContext -> ByteString -> ByteString -> IO (VM Concrete)
 runFrameCode context input code = do
   let contractWithCode = initialContract (RuntimeCode (ConcreteRuntimeCode code))
-  start <- stToIO $ makeVm $ defaultVMOpts
+  start <- stToIO $ makeVm $ (defaultVMOpts :: VMOpts Concrete)
     { contract = contractWithCode
     , calldata = (ConcreteBuf input, [])
     , frameContext = context
@@ -116,7 +116,7 @@ tests = testGroup "Concrete execution tests"
             case vm.result of
               Just (VMSuccess _) -> pure ()
               other -> assertFailure ("expected success, got " <> show other)
-            assertEqual label [Lit expected] vm.state.stack
+            assertEqual label [expected] vm.state.stack
 
       disabled <- runFrameCode Nothing mempty legacy
       case disabled.result of
@@ -124,11 +124,14 @@ tests = testGroup "Concrete execution tests"
         other -> assertFailure ("expected disabled TXPARAM, got " <> show other)
       expectStack "fixed claim" 1 =<< runFrameCode (Just fixed) mempty legacy
       expectStack "variable claim" 1 =<< runFrameCode (Just variable) claim (copyClaim <> lookupClaim)
+      let zeroKey = BS.pack [32, 32] <> word256Bytes 0 <> word256Bytes 0x5a
+          malformed = frameWithClaims (VariableClaims (Set.singleton (0x81a1, zeroKey))) params
+      expectStack "zero key" 0 =<< runFrameCode (Just malformed) zeroKey (copyClaim <> lookupClaim)
 
       miss <- runFrameCode (Just variable) mempty lookupClaim
       expectStack "missing claim" 0 miss
       assertEqual "memory expands on miss" 96 miss.state.memorySize
-      assertEqual "three pushes, HASCLAIM and memory expansion" (Just (1000 - 28)) (gasWord miss.state.gas)
+      assertEqual "three pushes, HASCLAIM and memory expansion" (Just (1000 - (3 + 2 + 3 + 3 + 9 + 9))) (gasWord miss.state.gas)
 
       let oversized = BS.pack [0x60, 131, 0x7f] <> BS.replicate 32 0xff <>
                       BS.pack [0x61, 0x81, 0xa1, 0xb4]
@@ -137,11 +140,11 @@ tests = testGroup "Concrete execution tests"
       assertEqual "invalid length skips memory access" 0 invalidLength.state.memorySize
       assertEqual "only base charge" (Just (1000 - 12)) (gasWord invalidLength.state.gas)
 
-      forM_ [0x05, 0x10, 0x108] $ \selector -> do
-        let code = BS.pack [0x61, unsafeInto (selector `div` 256), unsafeInto (selector `mod` 256), 0xb0]
+      forM_ [0x05, 0x10, 0x108] $ \parameterId -> do
+        let code = BS.pack [0x61, unsafeInto (parameterId `div` 256), unsafeInto (parameterId `mod` 256), 0xb0]
         badSelector <- runFrameCode (Just variable) mempty code
         case badSelector.result of
-          Just (VMFailure (InvalidFrameParameter actual)) -> assertEqual "invalid selector" selector actual
+          Just (VMFailure (InvalidFrameParameter actual)) -> assertEqual "invalid selector" parameterId actual
           other -> assertFailure ("expected invalid TXPARAM selector, got " <> show other)
   , testCase "frame wide signing hash" $ do
       let prefix = 0x3cde9d5eea3a052b4ad849a32c94c9f169778df2d0a101e232716b49d662d2fd
@@ -163,10 +166,37 @@ tests = testGroup "Concrete execution tests"
         other -> assertFailure ("expected disabled wide signing selector, got " <> show other)
       expectWord 1 =<< runClaim (WideClaims claims suffix)
       expectWord 0 =<< runClaim (WideClaims claims (suffix - 1))
+  , testCase "frame Sonatina claim query" $ do
+      -- Sonatina fae1e95a, variable_claim_query.sntn at -O2 and ethereum/EIPs#12932.
+      let code = hex "60606040523660208110156015575f5f5260205ff35b6020900380602060603760605f35b45f5260205ff3"
+          first = hex "20200000000000000000000000007e5f4552091a69125d5dfcb7b8c2659029395bdf3cde9d5eea3a052b4ad849a32c94c9f169778df2d0a101e232716b49d662d2fd"
+          second = hex "28287738fcd7f59fb18e3bbc9fd651c118d08f24fa60061fe4e5792cf79cf3fd4b17397b1206a7a180c23cde9d5eea3a052b4ad849a32c94c9f169778df2d0a101e232716b49d662d2fdfcc48bb28249abbe"
+          claims = Set.fromList [(0x81a1, first), (0x81a3, second)]
+          ctx = Just (frameWithClaims (VariableClaims claims) mempty)
+          check addr claim expected = do
+            vm <- runFrameCode ctx (word256Bytes addr <> claim) code
+            case vm.result of
+              Just (VMSuccess (ConcreteBuf actual)) -> assertEqual "claim" (word256Bytes expected) actual
+              other -> assertFailure ("expected success, got " <> show other)
+      forM_ [(0x81a1, first), (0x81a3, second)] $ \(addr, claim) -> do
+        check addr claim 1
+        check addr (BS.init claim <> BS.singleton (BS.last claim `xor` 1)) 0
+        check (addr + bit 160) claim 0
+      -- Fe MixedClaim.run() reconstructs the first claim using TXPARAM(8).
+      let account = hex "6060604052600436106025575f3560e01c63c04062268114601e576025565b5034156029575b5f5ffd5b60206060536020606153737e5f4552091a69125d5dfcb7b8c2659029395bdf6062526008b0608252604260606181a1b41560635760016065565b5f5b5f5260205ff3"
+          runAccount digest expected = do
+            let context = frameWithClaims (VariableClaims claims) (Map.singleton 8 digest)
+            vm <- runFrameCode (Just context) (hex "c0406226") account
+            case vm.result of
+              Just (VMSuccess (ConcreteBuf actual)) -> assertEqual "Fe claim" (word256Bytes expected) actual
+              other -> assertFailure ("expected success, got " <> show other)
+          signingHash = 0x3cde9d5eea3a052b4ad849a32c94c9f169778df2d0a101e232716b49d662d2fd
+      runAccount signingHash 1
+      runAccount (signingHash `xor` 1) 0
   , testCase "frame data and receipts" $ do
       let proof = FrameInfo 0 0 0 0 0 (ProofInput 130) (Just (FrameReceipt 1 42 0))
           current = FrameInfo 0 0 0 0 0 (VerifyInput (hex "010203")) Nothing
-          context = FrameContext (FixedClaims mempty) mempty (V.fromList [proof, current]) 1
+          context = TransactionFrameContext (FixedClaims mempty) mempty (V.fromList [proof, current]) 1
           run = runFrameCode (Just context) mempty . hex
           expectOutput expected vm = case vm.result of
             Just (VMSuccess (ConcreteBuf actual)) -> assertEqual "frame data or parameter" (word256Bytes expected) actual
