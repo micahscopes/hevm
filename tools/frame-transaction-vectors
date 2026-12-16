@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Bogota transaction_tests from execution-specs 0e5e8db25af8371453444d6c8778966a47d219b0.
+# Pass the directory for_bogota/bogota/eip8141_frame_transactions.
+set -euo pipefail
+cd "$1"
+sha256sum --check --status <<'PINS'
+e48d5ef1e3756d58fee4ce8f7fc9b8a36b175b50d383d099ff9ddfbf5ff0321f  proof_frames/proof_frame_static_constraints_transaction.json
+cfd21dad67f112553778fc17483203d1035551954b68129f5829d5f6e2b69d78  static_validity/expiry_verifier_constraints_transaction.json
+dc9528fc396e79fc4ec692138746f28c21f83806d1409ca6710ddf9df6003211  static_validity/frame_constraints_transaction.json
+5915c74025e67e54b661217759e37576fbebbeaabd115456d072c30c2d65868c  static_validity/gas_limit_cap_exempts_state_gas_transaction.json
+cb0659fd85c64f3e66cada3ac6e705b5b234bdaf64d6f56be217bfdb8febc0c9  static_validity/gas_limit_cap_from_calldata_floor_transaction.json
+bb2959bdde87ffd24afab5a6c3385aba207eca6b1c4cd11047a202dd72622995  static_validity/gas_limit_cap_from_frame_gas_transaction.json
+60dca45d1ae30bb23f046ca2bffb1e12bb5d5c948880ff7e16ab6f0e78cc031a  static_validity/invalid_tx_fields_transaction.json
+79783f23dc5c8c69a0d4de07b052ac91a5bbd71464e007e34dc01196fc603cfa  static_validity/zero_address_sender_transaction.json
+afce14e5ac39a20c3460e1096548c38adbbf066265f48fe8990603496662d1ca  transaction_hash/transaction_hash_covers_proofs.json
+12462b9fd34617a4b99a217635665120ac883bd54fa88d92dab89f273b18dcf2  transaction_hash/transaction_hash_vectors.json
+PINS
+jq -er 'to_entries[] | .key as $id | .value | .result.Bogota as $expected |
+  [$id,.txbytes,($expected.exception // "valid"),$expected.sender // "-", $expected.intrinsicGas, $expected.hash // "-"] |
+  map(ltrimstr("0x")) | @tsv' proof_frames/*.json static_validity/*.json transaction_hash/*.json
