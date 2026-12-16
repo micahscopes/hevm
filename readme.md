@@ -64,3 +64,35 @@ $ cabal run --enable-profiling hevm -- <CLI SUBCOMMAND> +RTS -s -p -RTS
 [dapptools](https://github.com/dapphub/dapptools/) project, and was forked to
 this repo by the formal methods team at the Ethereum Foundation in August 2022.
 
+
+### Experimental frame transactions
+
+A concrete caller opts in by supplying a transaction frame context. Ordinary
+transactions retain their usual gas deposit and nonce handling. In a frame,
+`APPROVE` records approval in the transaction substate. The host supplies
+the prior approval, the sender in transaction parameter 2 and the maximum
+escrow. A reverted call restores approval with the other substate fields.
+
+For the [mixed signature fixture](https://github.com/ethereum/EIPs/blob/ee55b43689c992616afdf5c4f83bf369ebd63d88/assets/eip-8141/mixed-signatures.json),
+`EVM.FrameProofs.resolveWideProofs` takes an unkeyed RLP envelope and a
+leanSPHINCS verifier. It derives the 40-byte digest, verifies secp256k1 and
+checks the second proof through the supplied verifier. This is a proof
+resolver. Transaction admission, frame scheduling and fee settlement still
+belong to the host.
+
+The concrete tests can run the Solidity verifier and the same four compiled
+query contracts as FeVM. Set `sphincs` to the ethereum/lean-sphincs checkout
+at 27c690a and `fevm` to the FeVM checkout at aa3648c. The generator checks
+both upstream Solidity file digests before relaxing the exact compiler
+pragma for local Solidity 0.8.x builds.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/ethereum/EIPs/ee55b43689c992616afdf5c4f83bf369ebd63d88/assets/eip-8141/mixed-signatures.json -o mixed-signatures.json
+tools/frame-sphincs-vectors "$sphincs" > sphincs.txt
+tools/frame-mixed-vector mixed-signatures.json "$fevm" > mixed.txt
+export HEVM_SPHINCS_VECTORS="$PWD/sphincs.txt"
+export HEVM_MIXED_VECTOR="$PWD/mixed.txt"
+cabal test hevm:test:test --test-options='-p /frame/' --test-show-details=direct
+```
+
+Without the environment variables the external fixture checks are omitted.

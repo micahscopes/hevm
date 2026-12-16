@@ -252,7 +252,7 @@ startCallWithValue target caller gas value transfer entry (cd, props) = do
   assign (#exploration % #iterations) mempty
   assign (#exploration % #pathsVisited) mempty
   assign (#exploration % #exploreDepth) 0
-  assign (#tx % #subState) (SubState mempty mempty mempty mempty mempty mempty)
+  assign (#tx % #subState) (SubState mempty mempty mempty mempty mempty mempty PendingApproval)
   assign (#tx % #isCreate) False
   execState (loadContract target) <$> get >>= put
   assign (#state % #callEnv % #calldata) cd

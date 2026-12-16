@@ -1,6 +1,7 @@
-module EVM.Keccak.Digest (singleBlockWord) where
+module EVM.Keccak.Digest (singleBlockWord, frameSigningHash) where
 
 import Data.ByteString (ByteString)
+import Data.ByteString qualified as BS
 import Data.ByteString.Unsafe qualified as BSUnsafe
 import Data.DoubleWord (Word128(..), Word256(..))
 import Data.Word (Word8, byteSwap64)
@@ -27,3 +28,14 @@ singleBlockWord bs = unsafeDupablePerformIO $
         c <- limb 16
         d <- limb 24
         pure (Just $! Word256 (Word128 a b) (Word128 c d))
+
+foreign import ccall unsafe "frame_signing_hash"
+  hashFrame :: Ptr Word8 -> Ptr Word8 -> CSize -> IO CInt
+
+-- | Squeeze 40 bytes without changing the Keccak-256 rate or domain.
+frameSigningHash :: ByteString -> Maybe ByteString
+frameSigningHash bs = unsafeDupablePerformIO $
+  BSUnsafe.unsafeUseAsCStringLen bs $ \(input, n) ->
+    allocaBytesAligned 40 8 $ \out -> do
+      rc <- hashFrame out (castPtr input) (fromIntegral n)
+      if rc /= 0 then pure Nothing else Just <$> BS.packCStringLen (castPtr out, 40)

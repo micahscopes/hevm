@@ -175,7 +175,7 @@ makeVm o = do
       , origin = txorigin
       , toAddr = txtoAddr
       , value = o.value
-      , subState = SubState mempty touched initialAccessedAddrs initialAccessedStorageKeys mempty mempty
+      , subState = SubState mempty touched initialAccessedAddrs initialAccessedStorageKeys mempty mempty (maybe PendingApproval (.priorApproval) o.frameContext)
       , isCreate = o.create
       , txReversion = Map.fromList ((o.address,o.contract):o.otherContracts)
       , txdataFloorGas = o.txdataFloorGas
@@ -425,6 +425,7 @@ splitMergedMemArg conf vm = case eqT @t @Symbolic of
   where
     halts :: GenericOp Word8 -> Bool
     halts = \case
+      OpApprove -> True
       OpReturn -> True
       OpRevert -> True
       _ -> False
@@ -440,6 +441,7 @@ splitMergedMemArg conf vm = case eqT @t @Symbolic of
       OpReturndatacopy -> (3, [0, 2])
       OpExtcodecopy -> (4, [1, 3])
       OpMcopy -> (3, [0, 1, 2])
+      OpApprove -> (3, [0, 1])
       OpReturn -> (2, [0, 1])
       OpRevert -> (2, [0, 1])
       OpLog n -> (2 + fromIntegral n, [0, 1])
@@ -884,6 +886,45 @@ exec1 conf = do
                       copyBytesToMemory buf sz (Lit 0) dstOff
                     SymbolicMemory mem -> do
                       assign (#state % #memory) (SymbolicMemory $ copySlice srcOff dstOff sz mem mem)
+
+        OpApprove -> case vm.tx.frameContext of
+          Nothing -> vmError $ UnrecognizedOpcode 0xaa
+          Just frame -> case stk of
+            Args3 offset size scope _ -> accessMemoryRange offset size $
+              forceConcrete scope "APPROVE scope" $ \requested -> do
+                let info = frame.transactionFrames V.! frame.currentFrameIndex
+                    refuse = finishFrame (FrameReverted mempty)
+                    accept approval = do
+                      output <- readMemory offset size
+                      assign (#tx % #subState % #frameApproval) approval
+                      finishFrame (FrameReturned output)
+                    execution = requested .&. 2 /= 0
+                    payment = requested .&. 1 /= 0
+                    prior = vm.tx.subState.frameApproval
+                case Map.lookup 2 frame.txParameters of
+                  Nothing -> vmError InvalidFrameContext
+                  Just senderWord
+                    | senderWord >= 2 ^ (160 :: Int) -> vmError InvalidFrameContext
+                    | litSelf /= Just info.resolvedTarget || requested == 0 || requested > 3
+                      || requested .&. into info.frameFlags /= requested
+                      || (execution && (prior /= PendingApproval || into info.resolvedTarget /= senderWord))
+                      || (payment && not execution && prior /= SenderApproved) -> refuse
+                    | not payment -> accept SenderApproved
+                    | otherwise -> forceConcrete this.balance "APPROVE payer balance" $ \balance ->
+                        if balance < frame.frameMaxCost then refuse else do
+                          let sender = forceEWordToEAddr (Lit senderWord)
+                          fetchAccount sender $ \account -> do
+                            -- Amsterdam charges 120 state bytes for a new account.
+                            let charge = if accountEmpty account then 120 * 1530 else 0
+                            case account.nonce of
+                              Nothing -> vmError InvalidFrameContext
+                              Just n | n == maxBound || info.frameStateGasLimit < charge ->
+                                vmError (OutOfGas info.frameStateGasLimit charge)
+                              Just n -> do
+                                assign (#env % #contracts % ix sender % #nonce) (Just (n + 1))
+                                assign (#env % #contracts % ix self % #balance) (Lit (balance - frame.frameMaxCost))
+                                accept (PaymentApproved info.resolvedTarget charge)
+            _ -> underrun
 
         OpTxparam -> case vm.tx.frameContext of
           Nothing -> vmError $ UnrecognizedOpcode 0xb0
@@ -1967,7 +2008,9 @@ finalize :: VMOps t => EVM t ()
 finalize = do
   let
     revertContracts  = use (#tx % #txReversion) >>= assign (#env % #contracts)
-    revertSubstate   = assign (#tx % #subState) (SubState mempty mempty mempty mempty mempty mempty)
+    revertSubstate   = do
+      context <- use (#tx % #frameContext)
+      assign (#tx % #subState) (SubState mempty mempty mempty mempty mempty mempty (maybe PendingApproval (.priorApproval) context))
 
   addAliasConstraints
   use #result >>= \case
@@ -2011,7 +2054,8 @@ finalize = do
   -- corresponding payment to the miner
   block <- use #block
 
-  payRefunds
+  context <- use (#tx % #frameContext)
+  when (isNothing context) payRefunds
 
   touchAccount block.coinbase
 

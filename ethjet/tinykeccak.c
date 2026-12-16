@@ -151,3 +151,8 @@ static inline int hash(uint8_t* out, size_t outlen,
 /*** FIPS202 SHA3 FOFs ***/
 defsha3(256)
 defsha3(512)
+
+// EIPs #12931: a fifth output lane from the same Ethereum Keccak-256 sponge.
+int frame_signing_hash(uint8_t *out, const uint8_t *in, size_t in_size) {
+    return hash(out, 40, in, in_size, 136, 0x01);
+}

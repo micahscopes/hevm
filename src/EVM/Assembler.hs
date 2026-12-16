@@ -99,6 +99,7 @@ assemble os = V.fromList $ concatMap go os
       OpMsize -> [LitByte 0x59]
       OpGas -> [LitByte 0x5A]
       OpJumpdest -> [LitByte 0x5B]
+      OpApprove -> [LitByte 0xaa]
       OpTxparam -> [LitByte 0xb0]
       OpFramedataload -> [LitByte 0xb1]
       OpFramedatacopy -> [LitByte 0xb2]

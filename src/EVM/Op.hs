@@ -161,6 +161,7 @@ intToOpName a =
     0xa3 -> "LOG3"
     0xa4 -> "LOG4"
     --
+    0xaa -> "APPROVE"
     0xb0 -> "TXPARAM"
     0xb1 -> "FRAMEDATALOAD"
     0xb2 -> "FRAMEDATACOPY"
@@ -252,6 +253,7 @@ opString (i, o) = let showPc x | x < 0x10 = '0' : showHex x ""
   OpMsize -> "MSIZE"
   OpGas -> "GAS"
   OpJumpdest -> "JUMPDEST"
+  OpApprove -> "APPROVE"
   OpTxparam -> "TXPARAM"
   OpFramedataload -> "FRAMEDATALOAD"
   OpFramedatacopy -> "FRAMEDATACOPY"
@@ -354,6 +356,7 @@ getOp x = case x of
   0x5d -> OpTstore
   0x5e -> OpMcopy
   0x5f -> OpPush0
+  0xaa -> OpApprove
   0xb0 -> OpTxparam
   0xb1 -> OpFramedataload
   0xb2 -> OpFramedatacopy

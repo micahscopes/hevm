@@ -129,6 +129,7 @@ library
     EVM.Op,
     EVM.Precompiled,
     EVM.RLP,
+    EVM.FrameProofs,
     EVM.Solidity,
     EVM.Stepper,
     EVM.Tracing,

@@ -6,7 +6,7 @@ module EVM.ConcreteExecution.ConcreteExecutionTests (tests) where
 import Control.Monad (forM_)
 import Control.Monad.ST (stToIO)
 import Control.Monad.State.Strict (execStateT, liftIO)
-import Data.Bits (bit, xor)
+import Data.Bits (bit, testBit, xor)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as C8
@@ -31,6 +31,8 @@ import EVM.Effects qualified as Effects
 import EVM.Exec (vmForEthrunCreation)
 import EVM.Expr (maybeLitByteSimp)
 import EVM.Fetch qualified as Fetch
+import EVM.FrameProofs (resolveWideProofs)
+import EVM.RLP qualified as RLP
 import EVM.Precompiled (execute)
 import EVM.Solidity (solcRuntime)
 import EVM.Stepper qualified
@@ -77,7 +79,7 @@ executeSingleCallVM src name func args = setupAndRunCall src name func args EVM.
 
 frameWithClaims :: VerifiedClaims -> Map.Map W256 W256 -> TransactionFrameContext
 frameWithClaims claims parameters = TransactionFrameContext claims parameters
-  (V.singleton (FrameInfo 0 0 0 0 0 (VerifyInput mempty) Nothing)) 0 False
+  (V.singleton (FrameInfo 0 0 0 0 0 (VerifyInput mempty) Nothing)) 0 False 0 PendingApproval
 
 runFrameCode :: Maybe TransactionFrameContext -> ByteString -> ByteString -> IO (VM Concrete)
 runFrameCode = runFrameCodeWithGas 1000
@@ -93,6 +95,37 @@ runFrameCodeWithGas limit context input code = do
     }
   Effects.runApp $ EVM.Stepper.interpret Fetch.noRpcConcreteFetcher (initTx start)
     EVM.Stepper.runFully
+
+-- Mirror check() in the pinned LeanSphincs.t.sol. All offsets include the selector.
+sphincsMutations :: ByteString -> [(String, Bool, ByteString)]
+sphincsMutations cd =
+  [flipAt (4 + idx `div` 8) (idx `mod` 8) | idx <- [0..1023]]
+  <> [ ("low bytes " <> show (mask, pos), False, lowBytes mask pos)
+     | mask <- [1..7 :: Int], pos <- Nothing : map Just [8..31]
+     , testBit mask 2 || maybe True (>= 20) pos ]
+  <> [flipAt (196 + idx) (idx `mod` 8) | idx <- [0..6771]]
+  <> [flipAt (196 + counter + idx `div` 8) (idx `mod` 8)
+     | counter <- [3760,4664,5568], idx <- [0..31]]
+  <> [ ("offset", True, BS.take 132 cd <> word256Bytes 192 <> BS.replicate 32 255 <> BS.drop 164 cd)
+     , ("padding", True, replace 6968 (BS.singleton 1))
+     , ("trailing", True, BS.snoc cd 1)
+     , ("declared short", False, replace 164 (word256Bytes 6771))
+     , ("declared long", False, replace 164 (word256Bytes 6773))
+     , ("encoded short", False, encodeSig (BS.init sig))
+     , ("encoded long", False, encodeSig (BS.snoc sig 0)) ]
+  where
+    sig = BS.take 6772 (BS.drop 196 cd)
+    encodeSig s = BS.take 164 cd <> word256Bytes (unsafeInto (BS.length s)) <> s
+      <> BS.replicate (6784 - BS.length s) 0
+    replace idx bytes = BS.take idx cd <> bytes <> BS.drop (idx + BS.length bytes) cd
+    flipAt idx b = ("bit " <> show (idx,b), False, replace idx (BS.singleton (BS.index cd idx `xor` bit b)))
+    lowBytes mask pos = BS.take 4 cd <> field 0 4 20 <> field 1 36 20
+      <> BS.take 32 (BS.drop 68 cd) <> field 2 100 8 <> BS.drop 132 cd
+      where
+        field n start used = BS.pack
+          [ if testBit mask n && idx >= used && maybe True (== idx) pos
+            then maybe 255 (const 0x5a) pos else BS.index cd (start + idx)
+          | idx <- [0..31] ]
 
 tests :: TestTree
 tests = testGroup "Concrete execution tests"
@@ -161,11 +194,17 @@ tests = testGroup "Concrete execution tests"
             let code = hex runtime
             forM_ cases $ \row -> case C8.words row of
               [label, expected, input] | expected == "0" || expected == "1" -> do
-                vm <- runFrameCodeWithGas 30000000 Nothing (hex input) code
-                case vm.result of
-                  Just (VMSuccess (ConcreteBuf actual)) ->
-                    assertEqual (C8.unpack label) (word256Bytes (if expected == "1" then 1 else 0)) actual
-                  other -> assertFailure (C8.unpack label <> show other)
+                let cd = hex input
+                    good = expected == "1"
+                    variants = if good then sphincsMutations cd else []
+                assertEqual "calldata size" 6980 (BS.length cd)
+                forM_ (("original", good, cd) : variants) $ \(name, valid, bytes) -> do
+                  vm <- runFrameCodeWithGas 30000000 Nothing bytes code
+                  let context = C8.unpack label <> " " <> name
+                  case vm.result of
+                    Just (VMSuccess (ConcreteBuf actual)) ->
+                      assertEqual context (word256Bytes (if valid then 1 else 0)) actual
+                    other -> assertFailure (context <> show other)
               _ -> assertFailure "invalid verifier vector"
           _ -> assertFailure "expected runtime and 37 verifier vectors"
   , testCase "frame wide signing hash" $ do
@@ -219,12 +258,125 @@ tests = testGroup "Concrete execution tests"
           signingHash = 0x3cde9d5eea3a052b4ad849a32c94c9f169778df2d0a101e232716b49d662d2fd
       runAccount signingHash 1
       runAccount (signingHash `xor` 1) 0
+  , testCase "frame mixed proof resolution and account approval when configured" $ do
+      mixed <- lookupEnv "HEVM_MIXED_VECTOR"
+      forM_ mixed $ \file -> do
+        [raw, preimage, wide, first, second, sonatina, fe, classic, coreQuery, code] <-
+          map hex . C8.lines <$> BS.readFile file
+        Just corpus <- lookupEnv "HEVM_SPHINCS_VECTORS"
+        (verifier:_) <- map hex . C8.lines <$> BS.readFile corpus
+        let checkSphincs key message sig = do
+              let padded b = b <> BS.replicate (32 - BS.length b) 0
+                  cd = hex "f2fd7e98" <> padded (BS.take 20 key) <> padded (BS.drop 20 key)
+                    <> BS.take 32 message <> padded (BS.drop 32 message)
+                    <> word256Bytes 160 <> word256Bytes 6772 <> sig <> BS.replicate 12 0
+              result <- runFrameCodeWithGas 30000000 Nothing cd verifier
+              case result.result of
+                Just (VMSuccess (ConcreteBuf out)) -> pure (out == word256Bytes 1)
+                other -> assertFailure (show other)
+        assertEqual "typed transaction" 6 (BS.head raw)
+        Just envelope@(RLP.List [chain,keys,nonce,senderField@(RLP.BS sender),RLP.List frames,fees,blobs]) <-
+          pure (RLP.rlpdecode (BS.tail raw))
+        Just (actual, digest, verified@(WideClaims claims _)) <- resolveWideProofs checkSphincs envelope
+        assertEqual "signing preimage" preimage actual
+        assertEqual "wide digest" wide digest
+        assertEqual "claims" (Set.fromList [(0x81a1,first),(0x81a3,second)]) claims
+        forM_ [0,1 :: Int] $ \idx -> do
+          let change (RLP.List [m,f,t,g,v,RLP.BS d]) =
+                RLP.List [m,f,t,g,v,RLP.BS (BS.init d <> BS.singleton (BS.last d `xor` 1))]
+              change _ = error "expected a proof"
+              altered = take idx frames <> [change (frames !! idx)] <> drop (idx + 1) frames
+          refused <- resolveWideProofs checkSphincs (RLP.List [chain,keys,nonce,senderField,RLP.List altered,fees,blobs])
+          assertBool "tampered proof" (isNothing refused)
+        let addr = truncateToAddr (word sender)
+            -- For this fixture the frame byte floor dominates execution limits.
+            floorGas = 12000 + 64 * sum (map (BS.length . RLP.rlpencode) frames)
+            cost = unsafeInto floorGas * 1000000000
+            contractAt runtime = initialContract (RuntimeCode (ConcreteRuntimeCode runtime))
+            others = zip (map LitAddr [0x123456..0x123459]) (map contractAt [sonatina,fe,classic,coreQuery])
+            params = Map.fromList [(2,word sender),(8,word (BS.take 32 digest))]
+            context = TransactionFrameContext verified params (V.fromList
+              [ FrameInfo 0x81a1 3100 0 0 0 (ProofInput 131) Nothing
+              , FrameInfo 0x81a3 23600 0 0 0 (ProofInput 6854) Nothing
+              , FrameInfo addr 60000 0 3 0 (VerifyInput mempty) Nothing
+              , FrameInfo 0x3333333333333333333333333333333333333333 30000 0 0 0 (SenderInput (hex "0102")) Nothing
+              ]) 2 False cost PendingApproval
+        initial <- stToIO $ makeVm $ (defaultVMOpts :: VMOpts Concrete)
+          { contract = (contractAt code) { balance = Lit (10^ (18 :: Int)), nonce = Just 7 }
+          , address = LitAddr addr, origin = LitAddr addr, otherContracts = others
+          , gas = toGas 60000, frameContext = Just context }
+        final <- Effects.runApp $ EVM.Stepper.interpret Fetch.noRpcConcreteFetcher (initTx initial)
+          EVM.Stepper.runFully
+        case final.result of
+          Just (VMSuccess _) -> pure ()
+          other -> assertFailure (show other)
+        assertEqual "approval" (PaymentApproved addr 0) final.tx.subState.frameApproval
+        let paid = final.env.contracts Map.! LitAddr addr
+        assertEqual "nonce" (Just 8) paid.nonce
+        assertEqual "escrow" (Lit (10^ (18 :: Int) - cost)) paid.balance
+  , testCase "frame APPROVE payment and refusal" $ do
+      let target = LitAddr 0xacab
+          run prior sender flags budget balance code = do
+            let info = FrameInfo 0xacab 1000 budget flags 0 (VerifyInput mempty) Nothing
+                ctx = TransactionFrameContext (FixedClaims mempty) (Map.singleton 2 sender)
+                  (V.singleton info) 0 True 64 prior
+                account = initialContract (RuntimeCode (ConcreteRuntimeCode (hex code)))
+            start <- stToIO $ makeVm $ (defaultVMOpts :: VMOpts Concrete)
+              { contract = account { balance = Lit balance, nonce = Just 0 }
+              , origin = forceEWordToEAddr (Lit sender)
+              , address = target
+              , frameContext = Just ctx
+              , gas = toGas 1000 }
+            Effects.runApp $ EVM.Stepper.interpret Fetch.noRpcConcreteFetcher (initTx start)
+              EVM.Stepper.runFully
+          checkAccount vm amount count = do
+            let account = vm.env.contracts Map.! target
+            assertEqual "balance" (Lit amount) account.balance
+            assertEqual "nonce" (Just count) account.nonce
+          both = "602a5f53600360015faafe"
+          pay = "60015f5faa"
+      disabled <- runFrameCode Nothing mempty (hex pay)
+      case disabled.result of
+        Just (VMFailure (UnrecognizedOpcode 0xaa)) -> pure ()
+        other -> assertFailure (show other)
+      ok <- run PendingApproval 0xacab 3 0 100 both
+      case ok.result of
+        Just (VMSuccess (ConcreteBuf returned)) -> assertEqual "terminal output" (hex "2a") returned
+        other -> assertFailure (show other)
+      checkAccount ok 36 1
+      assertEqual "payer" (PaymentApproved 0xacab 0) ok.tx.subState.frameApproval
+      -- A self-call with one byte of calldata approves. The outer frame
+      -- reverts only if the call succeeded, otherwise it executes INVALID.
+      rolled <- run PendingApproval 0xacab 3 0 100 "3615600a5760035f5faa5b5f5f60015f5f305af1601857fe5b5f5ffd"
+      case rolled.result of
+        Just (VMFailure (Revert (ConcreteBuf ""))) -> pure ()
+        other -> assertFailure (show other)
+      checkAccount rolled 100 0
+      assertEqual "approval rolled back" PendingApproval rolled.tx.subState.frameApproval
+      forM_ [(PendingApproval,3,63,both), (PendingApproval,1,100,pay),
+             (PendingApproval,2,100,both), (SenderApproved,3,100,both),
+             (PaymentApproved 0xacab 0,1,100,pay)] $ \(prior,flags,amount,code) -> do
+        refused <- run prior 0xacab flags 0 amount code
+        case refused.result of
+          Just (VMFailure (Revert (ConcreteBuf ""))) -> pure ()
+          other -> assertFailure (show other)
+        checkAccount refused amount 0
+        assertEqual "unchanged approval" prior refused.tx.subState.frameApproval
+      short <- run SenderApproved 0x1111 1 183599 100 pay
+      case short.result of
+        Just (VMFailure (OutOfGas 183599 183600)) -> pure ()
+        other -> assertFailure (show other)
+      checkAccount short 100 0
+      sponsored <- run SenderApproved 0x1111 1 183600 100 pay
+      checkAccount sponsored 36 0
+      assertEqual "sponsored sender" (Just 1) (sponsored.env.contracts Map.! LitAddr 0x1111).nonce
+      assertEqual "state gas" (PaymentApproved 0xacab 183600) sponsored.tx.subState.frameApproval
   , testCase "frame approval scope" $ do
       let first = FrameInfo 0 0 0 3 0 (VerifyInput mempty) Nothing
           sender = FrameInfo 0 0 0 1 0 (SenderInput mempty) Nothing
           run restricted later = do
             let context = TransactionFrameContext (WideClaims mempty 1) (Map.singleton 8 0)
-                  (V.fromList [first, later]) 0 restricted
+                  (V.fromList [first, later]) 0 restricted 0 PendingApproval
             vm <- runFrameCode (Just context) mempty (hex "00")
             case vm.result of
               Just (VMSuccess _) -> pure True
@@ -238,7 +390,7 @@ tests = testGroup "Concrete execution tests"
   , testCase "frame data and receipts" $ do
       let proof = FrameInfo 0 0 0 0 0 (ProofInput 130) (Just (FrameReceipt 1 42 0))
           current = FrameInfo 0 0 0 0 0 (VerifyInput (hex "010203")) Nothing
-          context = TransactionFrameContext (FixedClaims mempty) mempty (V.fromList [proof, current]) 1 False
+          context = TransactionFrameContext (FixedClaims mempty) mempty (V.fromList [proof, current]) 1 False 0 PendingApproval
           run = runFrameCode (Just context) mempty . hex
           expectOutput expected vm = case vm.result of
             Just (VMSuccess (ConcreteBuf actual)) -> assertEqual "frame data or parameter" (word256Bytes expected) actual

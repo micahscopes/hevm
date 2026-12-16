@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Usage: tools/frame-mixed-vector mixed-signatures.json fevm > mixed.txt
+# EIPs ee55b43689c992616afdf5c4f83bf369ebd63d88 assets/eip-8141/mixed-signatures.json
+# FEVM aa3648c, native/tools/src/mixed_signatures.fe contains the four compiler
+# outputs and the Yul account used in the cross-VM replay.
+set -euo pipefail
+printf '%s  %s\n' 94824c5d5cf566431f849ab4fa102bebee39542797025d444ae8fed60dcb77ab "$1" | sha256sum --check --status
+jq -er '(.rawTransaction,.signingPreimage,.wideSigHash,.resolvedClaims[]) | ltrimstr("0x")' "$1"
+for symbol in query account classic core_query code; do
+    sed -n "s/^    let $symbol = hex_bytes(\"0x\([a-f0-9]*\)\".*$/\1/p" "$2/native/tools/src/mixed_signatures.fe"
+done

@@ -318,7 +318,10 @@ initTx vm =
     coinbase = vm.block.coinbase
     value    = vm.state.callEnv.callvalue
     toContract = initialContract vm.state.code
-    preState = setupTx origin coinbase gasPrice gasLimit vm.env.contracts
+    -- Frame payment and nonce advancement occur at APPROVE.
+    preState = case vm.tx.frameContext of
+      Nothing -> setupTx origin coinbase gasPrice gasLimit vm.env.contracts
+      Just _ -> vm.env.contracts
     oldBalance = view (accountAt toAddr % #balance) preState
     creation = vm.tx.isCreate
     -- Check for collision at target address for CREATE transactions

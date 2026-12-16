@@ -934,6 +934,9 @@ data FrameContext
   deriving (Show, Generic)
 
 -- | The "accrued substate" across a transaction
+data FrameApproval = PendingApproval | SenderApproved | PaymentApproved Addr Word64
+  deriving (Eq, Ord, Show)
+
 data SubState = SubState
   { selfdestructs       :: [Expr EAddr]
   , touchedAccounts     :: [Expr EAddr]
@@ -941,6 +944,7 @@ data SubState = SubState
   , accessedStorageKeys :: Set (Expr EAddr, W256)
   , refunds             :: [(Expr EAddr, Word64)]
   , createdContracts    :: Set (Expr EAddr)
+  , frameApproval       :: FrameApproval
   -- in principle we should include logs here, but do not for now
   }
   deriving (Show)
@@ -1040,6 +1044,8 @@ data TransactionFrameContext = TransactionFrameContext
   , transactionFrames :: V.Vector FrameInfo
   , currentFrameIndex :: Int
   , verifyOnlyApproval :: Bool  -- ^ EIPs #12907 restricts approval flags to VERIFY.
+  , frameMaxCost :: W256
+  , priorApproval :: FrameApproval
   }
   deriving (Show)
 
@@ -1348,6 +1354,7 @@ data GenericOp a
   | OpMsize
   | OpGas
   | OpJumpdest
+  | OpApprove
   | OpTxparam
   | OpFramedataload
   | OpFramedatacopy
