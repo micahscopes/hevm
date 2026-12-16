@@ -1,16 +1,22 @@
 -- | Proof resolution for the paired wide-signing drafts (EIPs #12931 and
 -- #12932). The caller supplies the leanSPHINCS verifier and the decoded
 -- envelope. Fee, nonce and account admission belong to the transaction host.
-module EVM.FrameProofs (resolveWideProofs, wideSigningHash, ClaimFormat(..), FrameBudget(..), FrameSettlement(..), frameBudget, settleFrames) where
+module EVM.FrameProofs (resolveWideProofs, wideSigningHash, ClaimFormat(..), FrameBudget(..), FrameSettlement(..), frameBudget, settleFrames, applyFrameSettlement) where
 
 import Control.Monad (guard)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
+import Data.Map.Strict qualified as Map
 import Data.Set qualified as Set
+import EVM (emptyContract)
 import EVM.Keccak.Digest (frameSigningHash)
 import EVM.RLP (RLP(..), rlpencode, rlpWord256)
 import EVM.Sign (ecrec)
-import EVM.Types (Addr, FrameInfo(..), FrameInput(..), VerifiedClaims(..), W256, fromBE, truncateToAddr, word)
+import EVM.Types
+  ( Addr, Block(..), TransactionFrameContext(..), Contract(..), Env(..), EType(EAddr), Expr(Lit, LitAddr)
+  , FrameApproval(..), FrameInfo(..), FrameInput(..), SubState(..), TxState(..)
+  , VM(..), VMType(Concrete), VerifiedClaims(..), W256, fromBE, truncateToAddr, word
+  )
 import Witch (into)
 
 data Proof = Proof Addr W256 ByteString ByteString ByteString
@@ -175,3 +181,28 @@ decodeBudgetFrame format sender (List [BS mode, BS flags, BS target, List [BS ex
       dataCost = 16 * toInteger size - 12 * toInteger (BS.count 0 (BS.take ordinary payload))
   pure (metadata, 475 + transfer + dataCost + fromBE exec)
 decodeBudgetFrame _ _ _ = Nothing
+
+-- | Finish a concrete frame transaction once. Use the same context that
+-- debited the payer. A failed credit leaves the original VM unchanged.
+applyFrameSettlement :: FrameSettlement -> VM Concrete -> Maybe (VM Concrete)
+applyFrameSettlement split vm = do
+  let tx = vm.tx
+      sub = tx.subState
+      env = vm.env
+  context <- tx.frameContext
+  PaymentApproved payer _ <- pure sub.frameApproval
+  LitAddr beneficiary <- pure vm.block.coinbase
+  guard (sum (map toInteger [split.burned, split.reward, split.payerRefund]) ==
+         toInteger context.frameMaxCost)
+  let credit :: Addr -> W256 -> Map.Map (Expr EAddr) Contract -> Maybe (Map.Map (Expr EAddr) Contract)
+      credit _ 0 accounts = Just accounts
+      credit recipient value accounts = do
+        let key = LitAddr recipient
+            account = Map.findWithDefault emptyContract key accounts
+        Lit old <- pure account.balance
+        guard (value <= maxBound - old)
+        pure (Map.insert key (account { balance = Lit (old + value) }) accounts)
+  refunded <- credit payer split.payerRefund env.contracts
+  paid <- credit beneficiary split.reward refunded
+  pure vm { env = env { contracts = paid }
+          , tx = tx { frameContext = Nothing, subState = sub { frameApproval = PendingApproval } } }

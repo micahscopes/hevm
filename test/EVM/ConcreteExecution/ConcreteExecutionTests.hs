@@ -31,7 +31,7 @@ import EVM.Effects qualified as Effects
 import EVM.Exec (vmForEthrunCreation)
 import EVM.Expr (maybeLitByteSimp)
 import EVM.Fetch qualified as Fetch
-import EVM.FrameProofs (resolveWideProofs, wideSigningHash, ClaimFormat(..), FrameBudget(..), FrameSettlement(..), frameBudget, settleFrames)
+import EVM.FrameProofs (resolveWideProofs, wideSigningHash, ClaimFormat(..), FrameBudget(..), FrameSettlement(..), frameBudget, settleFrames, applyFrameSettlement)
 import EVM.RLP qualified as RLP
 import EVM.Precompiled (execute)
 import EVM.Solidity (solcRuntime)
@@ -409,6 +409,15 @@ tests = testGroup "Concrete execution tests"
         other -> assertFailure (show other)
       checkAccount ok 36 1
       assertEqual "payer" (PaymentApproved 0xacab 0) ok.tx.subState.frameApproval
+      let split = FrameSettlement 10 10 0 20 30 14
+      Just settled <- pure (applyFrameSettlement split ok)
+      checkAccount settled 50 1
+      assertEqual "coinbase reward" (Lit 30) (settled.env.contracts Map.! ok.block.coinbase).balance
+      Nothing <- pure (applyFrameSettlement split settled)
+      Nothing <- pure (applyFrameSettlement (split { payerRefund = 15 }) ok)
+      let shared = (ok :: VM Concrete) { block = (ok.block :: Block) { coinbase = target } }
+      Just combined <- pure (applyFrameSettlement split shared)
+      checkAccount combined 80 1
       -- A self-call with one byte of calldata approves. The outer frame
       -- reverts only if the call succeeded, otherwise it executes INVALID.
       rolled <- run PendingApproval 0xacab 3 0 100 "3615600a5760035f5faa5b5f5f60015f5f305af1601857fe5b5f5ffd"
@@ -416,6 +425,7 @@ tests = testGroup "Concrete execution tests"
         Just (VMFailure (Revert (ConcreteBuf ""))) -> pure ()
         other -> assertFailure (show other)
       checkAccount rolled 100 0
+      Nothing <- pure (applyFrameSettlement split rolled)
       assertEqual "approval rolled back" PendingApproval rolled.tx.subState.frameApproval
       forM_ [(PendingApproval,3,63,both), (PendingApproval,1,100,pay),
              (PendingApproval,2,100,both), (SenderApproved,3,100,both),
@@ -433,6 +443,8 @@ tests = testGroup "Concrete execution tests"
       checkAccount short 100 0
       sponsored <- run SenderApproved 0x1111 1 183600 100 pay
       checkAccount sponsored 36 0
+      Just reimbursed <- pure (applyFrameSettlement split sponsored)
+      checkAccount reimbursed 50 0
       assertEqual "sponsored sender" (Just 1) (sponsored.env.contracts Map.! LitAddr 0x1111).nonce
       assertEqual "state gas" (PaymentApproved 0xacab 183600) sponsored.tx.subState.frameApproval
   , testCase "frame approval scope" $ do

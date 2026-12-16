@@ -80,7 +80,8 @@ checks the second proof through the supplied verifier. The companion
 `frameBudget` decodes frame metadata and computes escrow and gas price
 from the envelope and block fees. Given final frame receipt charges and the
 refund counter, `settleFrames` computes payer gas, block gas, burn, tip and
-refund. Admission, scheduling and balance updates belong to the host.
+refund. `applyFrameSettlement` consumes the approved escrow once and credits
+the payer and block beneficiary. The host handles admission and scheduling.
 
 The concrete tests can run the Solidity verifier and the same four compiled
 query contracts as FeVM. Set `sphincs` to the ethereum/lean-sphincs checkout
