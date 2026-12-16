@@ -35,7 +35,7 @@ import EVM.Effects (Config (..))
 import Control.Monad (unless, when)
 import Control.Monad.ST (ST, RealWorld)
 import Control.Monad.State.Strict (MonadState, State, get, gets, lift, modify', put)
-import Data.Bits (FiniteBits, bit, countLeadingZeros, finiteBitSize)
+import Data.Bits (FiniteBits, bit, countLeadingZeros, finiteBitSize, shiftL)
 import Data.ByteArray qualified as BA
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
@@ -891,6 +891,8 @@ exec1 conf = do
             param:xs -> burn g_base $ forceConcrete param "TXPARAM selector" $ \selector ->
               let value = case selector of
                     0x00 -> Just 0x06
+                    0x10 | WideClaims _ suffix <- frame.verifiedClaims ->
+                      (\prefix -> shiftL prefix 64 + into suffix) <$> Map.lookup 0x08 frame.txParameters
                     _ | selector `elem` [0x01, 0x02, 0x03, 0x04, 0x07, 0x08, 0x09, 0x0a, 0x0b] ->
                           Map.lookup selector frame.txParameters
                       | otherwise -> Nothing
@@ -908,23 +910,25 @@ exec1 conf = do
               let pushResult found = do
                     next
                     assign' (#state % #stack) (Lit (if found then 1 else 0) : xs)
+                  checkBytes claims = burn g_verylow $
+                    forceConcrete third "HASCLAIM claim length" $ \len ->
+                      if len < 66 || len > 130 then pushResult False
+                      else burn (3 * unsafeInto ((len + 31) `div` 32)) $
+                        forceConcrete second "HASCLAIM memory offset" $ \offset ->
+                          accessLiteralMemoryRange offset len $
+                            forceConcrete verifier "HASCLAIM verifier" $ \v ->
+                              if v >= bit 160 then pushResult False
+                              else do
+                                bytes <- readMemory (Lit offset) (Lit len)
+                                forceConcreteBuf bytes "HASCLAIM claim bytes" $ \claim ->
+                                  pushResult (validVariableClaim claim && member (truncateToAddr v, claim) claims)
               in case frame.verifiedClaims of
                 FixedClaims claims -> burn g_verylow $
                   forceConcrete verifier "HASCLAIM verifier" $ \v ->
                     forceConcrete2 (second, third) "HASCLAIM key and message" $ \(key, msg) ->
                       pushResult (v < bit 160 && member (truncateToAddr v, key, msg) claims)
-                VariableClaims claims -> burn g_verylow $
-                  forceConcrete third "HASCLAIM claim length" $ \len ->
-                    if len < 66 || len > 130 then pushResult False
-                    else burn (3 * unsafeInto ((len + 31) `div` 32)) $
-                      forceConcrete second "HASCLAIM memory offset" $ \offset ->
-                        accessLiteralMemoryRange offset len $
-                          forceConcrete verifier "HASCLAIM verifier" $ \v ->
-                            if v >= bit 160 then pushResult False
-                            else do
-                              bytes <- readMemory (Lit offset) (Lit len)
-                              forceConcreteBuf bytes "HASCLAIM claim bytes" $ \claim ->
-                                pushResult (validVariableClaim claim && member (truncateToAddr v, claim) claims)
+                VariableClaims claims -> checkBytes claims
+                WideClaims claims _ -> checkBytes claims
             _ -> underrun
 
         OpMstore -> {-# SCC "OpMstore" #-}

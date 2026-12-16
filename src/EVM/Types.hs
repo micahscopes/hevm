@@ -1001,6 +1001,8 @@ type MutableMemory = STVector RealWorld Word8
 data VerifiedClaims
   = FixedClaims (Set (Addr, W256, W256))
   | VariableClaims (Set (Addr, ByteString))
+  | WideClaims (Set (Addr, ByteString)) Word64
+  -- ^ Variable claims paired with the eight-byte signing hash suffix (#12931 and #12932).
   deriving (Show)
 
 -- | Metadata for the current transaction frame, shared with its nested calls.

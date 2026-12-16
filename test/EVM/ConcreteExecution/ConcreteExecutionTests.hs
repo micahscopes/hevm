@@ -72,6 +72,18 @@ executeSingleCall src name func args = setupAndRunCall src name func args EVM.St
 executeSingleCallVM :: SourceCode -> ContractName -> FunctionName -> Args -> IO (VM Concrete)
 executeSingleCallVM src name func args = setupAndRunCall src name func args EVM.Stepper.runFully
 
+runFrameCode :: Maybe FrameContext -> ByteString -> ByteString -> IO (VM Concrete)
+runFrameCode context input code = do
+  let contractWithCode = initialContract (RuntimeCode (ConcreteRuntimeCode code))
+  start <- stToIO $ makeVm $ defaultVMOpts
+    { contract = contractWithCode
+    , calldata = (ConcreteBuf input, [])
+    , frameContext = context
+    , gas = toGas 1000
+    }
+  Effects.runApp $ EVM.Stepper.interpret Fetch.noRpcConcreteFetcher (initTx start)
+    EVM.Stepper.runFully
+
 tests :: TestTree
 tests = testGroup "Concrete execution tests"
   [ testCase "return-updated-input-argument" $ expectValue (AbiUInt 8 3) =<< executeSingleCall simpleUncheckedArithmeticExample "C" "a" [AbiUInt 8 1]
@@ -96,48 +108,57 @@ tests = testGroup "Concrete execution tests"
           legacy = BS.pack [0x60, 8, 0xb0, 0x60, 0x12, 0x61, 0x81, 0xa1, 0xb4]
           copyClaim = BS.pack [0x60, 66, 0x5f, 0x5f, 0x37]
           lookupClaim = BS.pack [0x60, 66, 0x5f, 0x61, 0x81, 0xa1, 0xb4]
-          run :: Maybe FrameContext -> ByteString -> ByteString -> IO (VM Concrete)
-          run context input code = do
-            let contractWithCode = initialContract (RuntimeCode (ConcreteRuntimeCode code))
-            start <- stToIO $ makeVm $ defaultVMOpts
-              { contract = contractWithCode
-              , calldata = (ConcreteBuf input, [])
-              , frameContext = context
-              , gas = toGas 1000
-              }
-            Effects.runApp $ EVM.Stepper.interpret Fetch.noRpcConcreteFetcher (initTx start)
-              EVM.Stepper.runFully
           expectStack label expected vm = do
             case vm.result of
               Just (VMSuccess _) -> pure ()
               other -> assertFailure ("expected success, got " <> show other)
             assertEqual label [Lit expected] vm.state.stack
 
-      disabled <- run Nothing mempty legacy
+      disabled <- runFrameCode Nothing mempty legacy
       case disabled.result of
         Just (VMFailure (UnrecognizedOpcode 0xb0)) -> pure ()
         other -> assertFailure ("expected disabled TXPARAM, got " <> show other)
-      expectStack "fixed claim" 1 =<< run (Just fixed) mempty legacy
-      expectStack "variable claim" 1 =<< run (Just variable) claim (copyClaim <> lookupClaim)
+      expectStack "fixed claim" 1 =<< runFrameCode (Just fixed) mempty legacy
+      expectStack "variable claim" 1 =<< runFrameCode (Just variable) claim (copyClaim <> lookupClaim)
 
-      miss <- run (Just variable) mempty lookupClaim
+      miss <- runFrameCode (Just variable) mempty lookupClaim
       expectStack "missing claim" 0 miss
       assertEqual "memory expands on miss" 96 miss.state.memorySize
       assertEqual "three pushes, HASCLAIM and memory expansion" (Just (1000 - 28)) (gasWord miss.state.gas)
 
       let oversized = BS.pack [0x60, 131, 0x7f] <> BS.replicate 32 0xff <>
                       BS.pack [0x61, 0x81, 0xa1, 0xb4]
-      invalidLength <- run (Just variable) mempty oversized
+      invalidLength <- runFrameCode (Just variable) mempty oversized
       expectStack "length outside range" 0 invalidLength
       assertEqual "invalid length skips memory access" 0 invalidLength.state.memorySize
       assertEqual "only base charge" (Just (1000 - 12)) (gasWord invalidLength.state.gas)
 
       forM_ [0x05, 0x10, 0x108] $ \selector -> do
         let code = BS.pack [0x61, unsafeInto (selector `div` 256), unsafeInto (selector `mod` 256), 0xb0]
-        badSelector <- run (Just variable) mempty code
+        badSelector <- runFrameCode (Just variable) mempty code
         case badSelector.result of
           Just (VMFailure (InvalidFrameParameter actual)) -> assertEqual "invalid selector" selector actual
           other -> assertFailure ("expected invalid TXPARAM selector, got " <> show other)
+  , testCase "frame wide signing hash" $ do
+      let prefix = 0x3cde9d5eea3a052b4ad849a32c94c9f169778df2d0a101e232716b49d662d2fd
+          suffix = 0xfcc48bb28249abbe
+          -- Resolved leanSPHINCS claim from ethereum/EIPs#12932 at ee55b43689c992616afdf5c4f83bf369ebd63d88.
+          claim = hex ("28287738fcd7f59fb18e3bbc9fd651c118d08f24fa60061fe4e5792cf79cf3fd4b17397b1206a7a180c2"
+                   <> "3cde9d5eea3a052b4ad849a32c94c9f169778df2d0a101e232716b49d662d2fdfcc48bb28249abbe")
+          claims = Set.singleton (0x81a3, claim)
+          params = Map.singleton 0x08 prefix
+          -- solc 0.8.33, optimized Yul. Reassemble the 40-byte signing hash and query HASCLAIM.
+          code = hex "602a5f80376008b0602a526010b060325260525f6181a3b45f5260205ff3"
+          runClaim format = runFrameCode (Just (FrameContext format params)) (BS.take 42 claim) code
+          expectWord value vm = case vm.result of
+            Just (VMSuccess (ConcreteBuf actual)) -> assertEqual "lookup result" (word256Bytes value) actual
+            other -> assertFailure ("expected success, got " <> show other)
+      narrow <- runClaim (VariableClaims claims)
+      case narrow.result of
+        Just (VMFailure (InvalidFrameParameter 0x10)) -> pure ()
+        other -> assertFailure ("expected disabled wide signing selector, got " <> show other)
+      expectWord 1 =<< runClaim (WideClaims claims suffix)
+      expectWord 0 =<< runClaim (WideClaims claims (suffix - 1))
   , testGroup "SWAP"
       [ testCase ("SWAP" <> show depth) $ do
           vm :: VM Concrete <- stToIO $ vmForEthrunCreation (BS.singleton (0x8f + depth))
