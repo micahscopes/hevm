@@ -35,7 +35,7 @@ import EVM.Effects (Config (..))
 import Control.Monad (unless, when)
 import Control.Monad.ST (ST, RealWorld)
 import Control.Monad.State.Strict (MonadState, State, get, gets, lift, modify', put)
-import Data.Bits (FiniteBits, bit, countLeadingZeros, finiteBitSize, shiftL)
+import Data.Bits (FiniteBits, bit, countLeadingZeros, finiteBitSize, shiftL, shiftR, (.&.))
 import Data.ByteArray qualified as BA
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
@@ -163,7 +163,12 @@ makeVm o = do
       touched = if o.create then [txorigin] else [txorigin, txtoAddr]
   memory <- ConcreteMemory <$> VS.Mutable.new 0
   pure $ setEIP2935Storage o $ setEIP4788Storage o $ VM
-    { result = Nothing
+    { result = case o.frameContext of
+        Nothing -> Nothing
+        Just frame -> case frame.transactionFrames V.!? frame.currentFrameIndex of
+          Nothing -> Just (VMFailure InvalidFrameContext)
+          Just FrameInfo{frameInput = ProofInput _} -> Just (VMFailure InvalidFrameContext)
+          _ -> Nothing
     , frames = mempty
     , tx = TxState
       { gasprice = o.gasprice
@@ -669,10 +674,7 @@ exec1 conf = do
         OpCalldataload -> {-# SCC "OpCalldataload" #-}
           case (eqT @t @Concrete, vm.state.callEnv.calldata) of
             (Just Refl, ConcreteBuf bs) -> stackOp1 g_verylow $ \offset ->
-              case toWord64 offset of
-                Just start | start < fromIntegral (BS.length bs) ->
-                  word $ padRight 32 $ BS.take 32 $ BS.drop (fromIntegral start) bs
-                _ -> 0
+              paddedInputWord bs offset
             (_, calldata) -> exprStackOp1 g_verylow $ \ind ->
               -- Expr.readWord wraps near 2^256. Calldata reads past the end return zero.
               case (ind, calldata) of
@@ -893,7 +895,9 @@ exec1 conf = do
                     0x00 -> Just 0x06
                     0x10 | WideClaims _ suffix <- frame.verifiedClaims ->
                       (\prefix -> shiftL prefix 64 + into suffix) <$> Map.lookup 0x08 frame.txParameters
-                    _ | selector `elem` [0x01, 0x02, 0x03, 0x04, 0x07, 0x08, 0x09, 0x0a, 0x0b] ->
+                    0x09 -> Just (unsafeInto (V.length frame.transactionFrames))
+                    0x0a -> Just (unsafeInto frame.currentFrameIndex)
+                    _ | selector `elem` [0x01, 0x02, 0x03, 0x04, 0x07, 0x08, 0x0b] ->
                           Map.lookup selector frame.txParameters
                       | otherwise -> Nothing
               in case value of
@@ -901,6 +905,43 @@ exec1 conf = do
                 Just w -> do
                   next
                   assign' (#state % #stack) (Lit w : xs)
+            _ -> underrun
+
+        OpFramedataload -> case vm.tx.frameContext of
+          Nothing -> vmError $ UnrecognizedOpcode 0xb1
+          Just frame -> case stk of
+            offset:index:xs -> burn g_verylow $
+              forceConcrete index "FRAMEDATALOAD frame index" $ \i ->
+                case frameInfoAt frame i >>= frameReadableData . (.frameInput) of
+                  Nothing -> vmError $ InvalidFrameParameter i
+                  Just input -> forceConcrete offset "FRAMEDATALOAD byte offset" $ \off -> do
+                    next
+                    assign' (#state % #stack) (Lit (paddedInputWord input off) : xs)
+            _ -> underrun
+
+        OpFramedatacopy -> case vm.tx.frameContext of
+          Nothing -> vmError $ UnrecognizedOpcode 0xb2
+          Just frame -> case stk of
+            dst:srcOffset:size:index:xs ->
+              forceConcrete index "FRAMEDATACOPY frame index" $ \i ->
+                case frameInfoAt frame i >>= frameReadableData . (.frameInput) of
+                  Nothing -> vmError $ InvalidFrameParameter i
+                  Just input -> burnCalldatacopy size $ accessMemoryRange dst size $ do
+                    next
+                    assign' (#state % #stack) xs
+                    copyBytesToMemory (ConcreteBuf input) size srcOffset dst
+            _ -> underrun
+
+        OpFrameparam -> case vm.tx.frameContext of
+          Nothing -> vmError $ UnrecognizedOpcode 0xb3
+          Just frame -> case stk of
+            index:param:xs -> burn g_base $
+              forceConcrete2 (index, param) "FRAMEPARAM frame index and selector" $ \(i, selector) ->
+                case getFrameParameter frame i selector of
+                  Nothing -> vmError $ InvalidFrameParameter selector
+                  Just value -> do
+                    next
+                    assign' (#state % #stack) (Lit value : xs)
             _ -> underrun
 
         OpHasclaim -> case vm.tx.frameContext of
@@ -1342,6 +1383,50 @@ exec1 conf = do
 
         OpInvalid -> {-# SCC "OpInvalid" #-} vmError $ UnrecognizedOpcode 0xfe
         OpUnknown xxx -> {-# SCC "OpUnknown" #-} vmError $ UnrecognizedOpcode xxx
+
+paddedInputWord :: ByteString -> W256 -> W256
+paddedInputWord input offset = case toWord64 offset of
+  Just start | start < fromIntegral (BS.length input) ->
+    word $ padRight 32 $ BS.take 32 $ BS.drop (fromIntegral start) input
+  _ -> 0
+
+frameInfoAt :: FrameContext -> W256 -> Maybe FrameInfo
+frameInfoAt frame index
+  | index < unsafeInto (V.length frame.transactionFrames) =
+      frame.transactionFrames V.!? unsafeInto index
+  | otherwise = Nothing
+
+frameReadableData :: FrameInput -> Maybe ByteString
+frameReadableData = \case
+  DefaultInput input -> Just input
+  VerifyInput input -> Just input
+  SenderInput input -> Just input
+  ProofInput _ -> Nothing
+
+getFrameParameter :: FrameContext -> W256 -> W256 -> Maybe W256
+getFrameParameter frame index selector = do
+  info <- frameInfoAt frame index
+  let receipt = if index < unsafeInto frame.currentFrameIndex then info.frameReceipt else Nothing
+  case selector of
+    0x00 -> Just (into info.resolvedTarget)
+    0x01 -> Just (into info.frameExecutionGasLimit)
+    0x02 -> Just $ case info.frameInput of
+      DefaultInput _ -> 0
+      VerifyInput _ -> 1
+      SenderInput _ -> 2
+      ProofInput _ -> 3
+    0x03 -> Just (into info.frameFlags)
+    0x04 -> case info.frameInput of
+      ProofInput n -> Just (into n)
+      input -> unsafeInto . BS.length <$> frameReadableData input
+    0x05 -> into . (.frameStatus) <$> receipt
+    0x06 -> Just (into (info.frameFlags .&. 3))
+    0x07 -> Just (into (shiftR info.frameFlags 2 .&. 1))
+    0x08 -> Just info.frameValue
+    0x09 -> Just (into info.frameStateGasLimit)
+    0x0a -> into . (.frameExecutionGasUsed) <$> receipt
+    0x0b -> into . (.frameStateGasUsed) <$> receipt
+    _ -> Nothing
 
 validVariableClaim :: ByteString -> Bool
 validVariableClaim claim = case BS.unpack (BS.take 2 claim) of

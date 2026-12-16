@@ -463,6 +463,7 @@ contractPathPart x = T.split (== ':') x !! 0
 prettyError :: EvmError -> String
 prettyError = \case
   InvalidFrameParameter p -> "Invalid frame parameter " <> show p
+  InvalidFrameContext -> "Invalid frame context"
   IllegalOverflow -> "Illegal overflow"
   SelfDestruction -> "Self destruct"
   StackLimitExceeded -> "Stack limit exceeded"

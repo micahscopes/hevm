@@ -152,6 +152,7 @@ mapErrorChildrenM g = \case
   e@OutOfGas{} -> pure e
   e@StackLimitExceeded -> pure e
   e@InvalidFrameParameter{} -> pure e
+  e@InvalidFrameContext -> pure e
   e@IllegalOverflow -> pure e
   e@StateChangeWhileStatic -> pure e
   e@InvalidMemoryAccess -> pure e

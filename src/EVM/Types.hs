@@ -605,6 +605,7 @@ data EvmError
   = BalanceTooLow (Expr EWord) (Expr EWord)
   | UnrecognizedOpcode Word8
   | InvalidFrameParameter W256
+  | InvalidFrameContext
   | SelfDestruction
   | StackUnderrun
   | BadJumpDestination
@@ -644,6 +645,7 @@ evmErrToString = \case
   IllegalOverflow         -> "Gas uint64 overflow"
   UnrecognizedOpcode op   -> "Invalid opcode: 0x" <> showHex op ""
   InvalidFrameParameter p -> "Invalid frame parameter: " <> show p
+  InvalidFrameContext     -> "Invalid frame context"
   NonceOverflow           -> "Nonce uint64 overflow"
   StackUnderrun           -> "Stack underflow"
   StackLimitExceeded      -> "Stack limit reached"
@@ -1005,10 +1007,38 @@ data VerifiedClaims
   -- ^ Variable claims paired with the eight-byte signing hash suffix (#12931 and #12932).
   deriving (Show)
 
+data FrameInput
+  = DefaultInput ByteString
+  | VerifyInput ByteString
+  | SenderInput ByteString
+  | ProofInput Word64
+  -- ^ Proof data is visible to introspection only as its byte length.
+  deriving (Show)
+
+data FrameReceipt = FrameReceipt
+  { frameStatus :: Word8
+  , frameExecutionGasUsed :: Word64
+  , frameStateGasUsed :: Word64
+  }
+  deriving (Show)
+
+data FrameInfo = FrameInfo
+  { resolvedTarget :: Addr
+  , frameExecutionGasLimit :: Word64
+  , frameStateGasLimit :: Word64
+  , frameFlags :: Word8
+  , frameValue :: W256
+  , frameInput :: FrameInput
+  , frameReceipt :: Maybe FrameReceipt
+  }
+  deriving (Show)
+
 -- | Metadata for the current transaction frame, shared with its nested calls.
 data FrameContext = FrameContext
   { verifiedClaims :: VerifiedClaims
   , txParameters :: Map W256 W256
+  , transactionFrames :: V.Vector FrameInfo
+  , currentFrameIndex :: Int
   }
   deriving (Show)
 
@@ -1318,6 +1348,9 @@ data GenericOp a
   | OpGas
   | OpJumpdest
   | OpTxparam
+  | OpFramedataload
+  | OpFramedatacopy
+  | OpFrameparam
   | OpHasclaim
   | OpCreate
   | OpCall

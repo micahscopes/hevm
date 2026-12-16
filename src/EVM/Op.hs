@@ -162,6 +162,9 @@ intToOpName a =
     0xa4 -> "LOG4"
     --
     0xb0 -> "TXPARAM"
+    0xb1 -> "FRAMEDATALOAD"
+    0xb2 -> "FRAMEDATACOPY"
+    0xb3 -> "FRAMEPARAM"
     0xb4 -> "HASCLAIM"
     0xf0 -> "CREATE"
     0xf1 -> "CALL"
@@ -250,6 +253,9 @@ opString (i, o) = let showPc x | x < 0x10 = '0' : showHex x ""
   OpGas -> "GAS"
   OpJumpdest -> "JUMPDEST"
   OpTxparam -> "TXPARAM"
+  OpFramedataload -> "FRAMEDATALOAD"
+  OpFramedatacopy -> "FRAMEDATACOPY"
+  OpFrameparam -> "FRAMEPARAM"
   OpHasclaim -> "HASCLAIM"
   OpCreate -> "CREATE"
   OpCall -> "CALL"
@@ -349,6 +355,9 @@ getOp x = case x of
   0x5e -> OpMcopy
   0x5f -> OpPush0
   0xb0 -> OpTxparam
+  0xb1 -> OpFramedataload
+  0xb2 -> OpFramedatacopy
+  0xb3 -> OpFrameparam
   0xb4 -> OpHasclaim
   0xf0 -> OpCreate
   0xf1 -> OpCall

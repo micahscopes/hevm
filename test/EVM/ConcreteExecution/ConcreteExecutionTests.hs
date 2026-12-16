@@ -72,6 +72,10 @@ executeSingleCall src name func args = setupAndRunCall src name func args EVM.St
 executeSingleCallVM :: SourceCode -> ContractName -> FunctionName -> Args -> IO (VM Concrete)
 executeSingleCallVM src name func args = setupAndRunCall src name func args EVM.Stepper.runFully
 
+frameWithClaims :: VerifiedClaims -> Map.Map W256 W256 -> FrameContext
+frameWithClaims claims parameters = FrameContext claims parameters
+  (V.singleton (FrameInfo 0 0 0 0 0 (VerifyInput mempty) Nothing)) 0
+
 runFrameCode :: Maybe FrameContext -> ByteString -> ByteString -> IO (VM Concrete)
 runFrameCode context input code = do
   let contractWithCode = initialContract (RuntimeCode (ConcreteRuntimeCode code))
@@ -101,9 +105,9 @@ tests = testGroup "Concrete execution tests"
       assertEqual "out-of-range indexes" (replicate 5 0)
         (bytesAt [32, bit 64, bit 128, bit 192, maxBound])
   , testCase "frame claim encodings and TXPARAM selectors" $ do
-      let fixed = FrameContext (FixedClaims (Set.singleton (0x81a1, 0x12, 0x5a))) params
+      let fixed = frameWithClaims (FixedClaims (Set.singleton (0x81a1, 0x12, 0x5a))) params
           claim = BS.pack [32, 32] <> word256Bytes 0x12 <> word256Bytes 0x5a
-          variable = FrameContext (VariableClaims (Set.singleton (0x81a1, claim))) params
+          variable = frameWithClaims (VariableClaims (Set.singleton (0x81a1, claim))) params
           params = Map.singleton 0x08 0x5a
           legacy = BS.pack [0x60, 8, 0xb0, 0x60, 0x12, 0x61, 0x81, 0xa1, 0xb4]
           copyClaim = BS.pack [0x60, 66, 0x5f, 0x5f, 0x37]
@@ -149,7 +153,7 @@ tests = testGroup "Concrete execution tests"
           params = Map.singleton 0x08 prefix
           -- solc 0.8.33, optimized Yul. Reassemble the 40-byte signing hash and query HASCLAIM.
           code = hex "602a5f80376008b0602a526010b060325260525f6181a3b45f5260205ff3"
-          runClaim format = runFrameCode (Just (FrameContext format params)) (BS.take 42 claim) code
+          runClaim format = runFrameCode (Just (frameWithClaims format params)) (BS.take 42 claim) code
           expectWord value vm = case vm.result of
             Just (VMSuccess (ConcreteBuf actual)) -> assertEqual "lookup result" (word256Bytes value) actual
             other -> assertFailure ("expected success, got " <> show other)
@@ -159,6 +163,24 @@ tests = testGroup "Concrete execution tests"
         other -> assertFailure ("expected disabled wide signing selector, got " <> show other)
       expectWord 1 =<< runClaim (WideClaims claims suffix)
       expectWord 0 =<< runClaim (WideClaims claims (suffix - 1))
+  , testCase "frame data and receipts" $ do
+      let proof = FrameInfo 0 0 0 0 0 (ProofInput 130) (Just (FrameReceipt 1 42 0))
+          current = FrameInfo 0 0 0 0 0 (VerifyInput (hex "010203")) Nothing
+          context = FrameContext (FixedClaims mempty) mempty (V.fromList [proof, current]) 1
+          run = runFrameCode (Just context) mempty . hex
+          expectOutput expected vm = case vm.result of
+            Just (VMSuccess (ConcreteBuf actual)) -> assertEqual "frame data or parameter" (word256Bytes expected) actual
+            other -> assertFailure ("expected success, got " <> show other)
+          expectHalt vm = case vm.result of
+            Just (VMFailure InvalidFrameParameter{}) -> pure ()
+            other -> assertFailure ("expected frame parameter error, got " <> show other)
+      expectOutput 130 =<< run "60045fb35f5260205ff3"
+      expectOutput 42 =<< run "600a5fb35f5260205ff3"
+      expectHalt =<< run "600a6001b3"
+      expectOutput (word (hex "0203" <> BS.replicate 30 0)) =<< run "60016001b15f5260205ff3"
+      expectOutput (word (hex "0203" <> BS.replicate 30 0)) =<< run "6001602060015fb260205ff3"
+      expectHalt =<< run "5f5fb1"
+      expectHalt =<< run "5f5f5f5fb2"
   , testGroup "SWAP"
       [ testCase ("SWAP" <> show depth) $ do
           vm :: VM Concrete <- stToIO $ vmForEthrunCreation (BS.singleton (0x8f + depth))
