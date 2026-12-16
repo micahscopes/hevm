@@ -166,22 +166,26 @@ tests = testGroup "Concrete execution tests"
         other -> assertFailure ("expected disabled wide signing selector, got " <> show other)
       expectWord 1 =<< runClaim (WideClaims claims suffix)
       expectWord 0 =<< runClaim (WideClaims claims (suffix - 1))
-  , testCase "frame Sonatina claim query" $ do
+  , testCase "frame compiled claim queries" $ do
       -- Sonatina fae1e95a, variable_claim_query.sntn at -O2 and ethereum/EIPs#12932.
-      let code = hex "60606040523660208110156015575f5f5260205ff35b6020900380602060603760605f35b45f5260205ff3"
+      let sonatina = hex "60606040523660208110156015575f5f5260205ff35b6020900380602060603760605f35b45f5260205ff3"
+          -- FEVM native/conformance/claims, Classic and Core Solidity fallback runtimes.
+          classic = hex "608060405260203610156010575f5ffd5b36601f190160828111156021575f5ffd5b608260206080378060805f35b45f5260205ff3"
+          coreQuery = hex "60a060405261012060405261012060405260405160a0810180821115603257634e487b7160e01b5f52604160045260245ffd5b60405260203610156042575b5f5ffd5b6020360360828111603e5780602083375f35919091b45f5260205ff3"
           first = hex "20200000000000000000000000007e5f4552091a69125d5dfcb7b8c2659029395bdf3cde9d5eea3a052b4ad849a32c94c9f169778df2d0a101e232716b49d662d2fd"
           second = hex "28287738fcd7f59fb18e3bbc9fd651c118d08f24fa60061fe4e5792cf79cf3fd4b17397b1206a7a180c23cde9d5eea3a052b4ad849a32c94c9f169778df2d0a101e232716b49d662d2fdfcc48bb28249abbe"
           claims = Set.fromList [(0x81a1, first), (0x81a3, second)]
           ctx = Just (frameWithClaims (VariableClaims claims) mempty)
-          check addr claim expected = do
+          check code addr claim expected = do
             vm <- runFrameCode ctx (word256Bytes addr <> claim) code
             case vm.result of
               Just (VMSuccess (ConcreteBuf actual)) -> assertEqual "claim" (word256Bytes expected) actual
               other -> assertFailure ("expected success, got " <> show other)
-      forM_ [(0x81a1, first), (0x81a3, second)] $ \(addr, claim) -> do
-        check addr claim 1
-        check addr (BS.init claim <> BS.singleton (BS.last claim `xor` 1)) 0
-        check (addr + bit 160) claim 0
+      forM_ [sonatina, classic, coreQuery] $ \code ->
+        forM_ [(0x81a1, first), (0x81a3, second)] $ \(addr, claim) -> do
+          check code addr claim 1
+          check code addr (BS.init claim <> BS.singleton (BS.last claim `xor` 1)) 0
+          check code (addr + bit 160) claim 0
       -- Fe MixedClaim.run() reconstructs the first claim using TXPARAM(8).
       let account = hex "6060604052600436106025575f3560e01c63c04062268114601e576025565b5034156029575b5f5ffd5b60206060536020606153737e5f4552091a69125d5dfcb7b8c2659029395bdf6062526008b0608252604260606181a1b41560635760016065565b5f5b5f5260205ff3"
           runAccount digest expected = do
