@@ -3,7 +3,7 @@
 
 module EVM.ConcreteExecution.ConcreteExecutionTests (tests) where
 
-import Control.Monad (forM_)
+import Control.Monad (forM_, when)
 import Control.Monad.ST (stToIO)
 import Control.Monad.State.Strict (execStateT, liftIO)
 import Data.Bits (bit, testBit, xor)
@@ -31,7 +31,7 @@ import EVM.Effects qualified as Effects
 import EVM.Exec (vmForEthrunCreation)
 import EVM.Expr (maybeLitByteSimp)
 import EVM.Fetch qualified as Fetch
-import EVM.FrameProofs (resolveWideProofs, wideSigningHash, ClaimFormat(..), frameBudget)
+import EVM.FrameProofs (resolveWideProofs, wideSigningHash, ClaimFormat(..), FrameBudget(..), FrameSettlement(..), frameBudget, settleFrames)
 import EVM.RLP qualified as RLP
 import EVM.Precompiled (execute)
 import EVM.Solidity (solcRuntime)
@@ -271,16 +271,44 @@ tests = testGroup "Concrete execution tests"
       vectors <- lookupEnv "HEVM_FEE_VECTORS"
       forM_ vectors $ \file -> do
         rows <- C8.lines <$> BS.readFile file
-        assertEqual "tip product cases" 3 (length rows)
+        assertEqual "fee budget cases" 28 (length rows)
         forM_ rows $ \row -> do
-          [raw, base, expectedCost, expectedPrice] <- pure (map hex (C8.words row))
-          Just (6, payload) <- pure (BS.uncons raw)
+          (fixture:action:raw:base:blob:expected) <- pure (C8.words row)
+          Just (6, payload) <- pure (BS.uncons (hex raw))
           Just envelope <- pure (RLP.rlpdecode payload)
-          Just (_, cost, price) <- pure (frameBudget FixedClaim (word base) Nothing envelope)
-          assertEqual "escrow" (word expectedCost) cost
-          assertEqual "gas price" (word expectedPrice) price
-          Nothing <- pure (frameBudget VariableClaim (word base) Nothing envelope)
-          pure ()
+          let amount = word . hex
+              decode format = frameBudget format (amount base) (Just (amount blob)) envelope
+          case (action, decode FixedClaim) of
+            ("short", Nothing) -> pure ()
+            ("funded", Just _) -> pure () -- This case fails later during execution.
+            ("settle", Just budget) -> do
+              [cost, price, used, expectedReward, startBalance, endBalance, e1, s1, e2, s2, e3, s3] <- pure expected
+              when (cost /= "-") $ assertEqual "escrow" (amount cost) budget.escrow
+              when (price /= "-") $ assertEqual "gas price" (amount price) budget.gasPrice
+              let gas e s = (toInteger (amount e), toInteger (amount s))
+              Just paid <- pure (settleFrames budget [gas e1 s1, gas e2 s2, gas e3 s3] 0)
+              assertEqual "receipt gas" (toInteger (amount used)) paid.payerGas
+              assertEqual "coinbase" (amount expectedReward) paid.reward
+              assertEqual "payer" (amount endBalance) (amount startBalance - budget.escrow + paid.payerRefund)
+              assertEqual "conservation" budget.escrow (paid.burned + paid.reward + paid.payerRefund)
+              when (fixture == "tip_products_beyond_256_bits.json") $ do
+                Nothing <- pure (decode VariableClaim)
+                pure ()
+            _ -> assertFailure ("unexpected fee result in " <> C8.unpack fixture)
+  , testCase "frame settlement caps refunds and preserves block gas" $ do
+      let frame = FrameInfo 1 95 100 0 0 (DefaultInput mempty) Nothing
+          budget = FrameBudget [frame] 1000 5 5 10 2 0 3
+      Just paid <- pure (settleFrames budget [(75,20)] 90)
+      assertEqual "payer gas" 80 paid.payerGas
+      assertEqual "block execution" 80 paid.blockExecutionGas
+      assertEqual "block state" 20 paid.blockStateGas
+      assertEqual "tip" 240 paid.reward
+      assertEqual "refund" 600 paid.payerRefund
+      Just floored <- pure (settleFrames budget [(0,100)] 99)
+      assertEqual "state gas plus floor" 110 floored.payerGas
+      Nothing <- pure (settleFrames budget [(96,0)] 0)
+      Nothing <- pure (settleFrames budget [(0,101)] 0)
+      pure ()
   , testCase "frame payment resolution caps oversized tips" $ do
       let empty = RLP.BS mempty
           nil = RLP.List []
@@ -290,7 +318,7 @@ tests = testGroup "Concrete execution tests"
           budget cap tip blobs price =
             let fees = RLP.List [RLP.rlpWord256 cap, RLP.rlpWord256 tip]
                 envelope = RLP.List [empty,nil,empty,sender,RLP.List [frame],fees,blobs]
-            in (\(_, cost, _) -> cost) <$> frameBudget VariableClaim 2 price envelope
+            in (\b -> b.escrow) <$> frameBudget VariableClaim 2 price envelope
           blob = RLP.List [RLP.BS (BS.replicate 32 1)]
       assertEqual "execution and state gas" (Just (22480 * 5)) (budget 200000 3 nil Nothing)
       assertEqual "tip cap" (Just 200000) (budget 200000 maxBound nil Nothing)
@@ -327,8 +355,10 @@ tests = testGroup "Concrete execution tests"
               altered = take idx frames <> [change (frames !! idx)] <> drop (idx + 1) frames
           refused <- resolveWideProofs checkSphincs (RLP.List [chain,keys,nonce,senderField,RLP.List altered,fees,blobs])
           assertBool "tampered proof" (isNothing refused)
-        Just (metadata, cost, price) <- pure (frameBudget VariableClaim 0 Nothing envelope)
-        assertEqual "priority price" 1000000000 price
+        Just budget <- pure (frameBudget VariableClaim 0 Nothing envelope)
+        let cost = budget.escrow
+            metadata = budget.metadata
+        assertEqual "priority price" 1000000000 budget.gasPrice
         assertEqual "calldata floor binds" ((12000 + 64 * 0x1bb9) * 1000000000) cost
         let addr = truncateToAddr (word sender)
             contractAt runtime = initialContract (RuntimeCode (ConcreteRuntimeCode runtime))

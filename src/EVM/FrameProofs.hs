@@ -1,7 +1,7 @@
 -- | Proof resolution for the paired wide-signing drafts (EIPs #12931 and
 -- #12932). The caller supplies the leanSPHINCS verifier and the decoded
 -- envelope. Fee, nonce and account admission belong to the transaction host.
-module EVM.FrameProofs (resolveWideProofs, wideSigningHash, ClaimFormat(..), frameBudget) where
+module EVM.FrameProofs (resolveWideProofs, wideSigningHash, ClaimFormat(..), FrameBudget(..), FrameSettlement(..), frameBudget, settleFrames) where
 
 import Control.Monad (guard)
 import Data.ByteString (ByteString)
@@ -82,10 +82,49 @@ elide _ = Nothing
 
 data ClaimFormat = FixedClaim | VariableClaim
 
+data FrameBudget = FrameBudget
+  { metadata :: [FrameInfo]
+  , escrow :: W256
+  , gasPrice :: W256
+  , intrinsic :: Integer
+  , calldataFloor :: Integer
+  , basePrice :: Integer
+  , blobCost :: Integer
+  , maxPriority :: Integer
+  }
+
+data FrameSettlement = FrameSettlement
+  { payerGas :: Integer
+  , blockExecutionGas :: Integer
+  , blockStateGas :: Integer
+  , burned :: W256
+  , reward :: W256
+  , payerRefund :: W256
+  }
+
+-- | Use final frame receipt charges, after state refills and rollback.
+-- Storage refunds reduce payer gas but do not reduce block execution gas.
+settleFrames :: FrameBudget -> [(Integer, Integer)] -> Integer -> Maybe FrameSettlement
+settleFrames budget usage refund = do
+  guard (refund >= 0 && length usage == length budget.metadata)
+  let valid (e, s) (FrameInfo _ el sl _ _ _ _) =
+        e >= 0 && s >= 0 && e <= toInteger el && s <= toInteger sl
+  guard (and (zipWith valid usage budget.metadata))
+  let execution = budget.intrinsic + sum (map fst usage)
+      stateGas = sum (map snd usage)
+      applied = min refund ((execution + stateGas) `div` 5)
+      paid = max budget.calldataFloor (execution - applied) + stateGas
+      burn = paid * budget.basePrice + budget.blobCost
+      remaining = toInteger budget.escrow - burn
+      priority = min remaining (paid * budget.maxPriority)
+  guard (remaining >= 0)
+  pure (FrameSettlement paid (max budget.calldataFloor execution) stateGas
+    (fromInteger burn) (fromInteger priority) (fromInteger (remaining - priority)))
+
 -- | Decode the unkeyed frame metadata and compute payment escrow. The
 -- transaction host supplies the block base fee and optional blob base fee.
 -- This is separate from proof verification and account admission.
-frameBudget :: ClaimFormat -> W256 -> Maybe W256 -> RLP -> Maybe ([FrameInfo], W256, W256)
+frameBudget :: ClaimFormat -> W256 -> Maybe W256 -> RLP -> Maybe FrameBudget
 frameBudget format baseFee blobFee (List [_, List [], _, BS sender, List frames, List [BS cap, BS tip], List blobs]) = do
   guard (BS.length sender == 20 && not (null frames) && length frames <= 64)
   guard (canonical 32 cap && canonical 32 tip)
@@ -95,12 +134,15 @@ frameBudget format baseFee blobFee (List [_, List [], _, BS sender, List frames,
   let execution = 12000 + sum charges
       byteFloor = 12000 + 64 * sum (map (toInteger . BS.length . rlpencode) frames)
       gas = max execution byteFloor + sum (map (\f -> toInteger f.frameStateGasLimit) metadata)
-      required = gas * toInteger baseFee + 131072 * toInteger (length blobs) * blobPrice
+      blobCharge = 131072 * toInteger (length blobs) * blobPrice
+      required = gas * toInteger baseFee + blobCharge
       limit = fromBE cap :: Integer
   guard (required <= limit)
   -- The product can exceed 256 bits before applying the fee cap.
   let priority = min (limit - required) (gas * fromBE tip)
-  pure (metadata, fromInteger (required + priority), baseFee + fromInteger (priority `div` gas))
+      fixed = execution - sum (map (\f -> toInteger f.frameExecutionGasLimit) metadata)
+  pure (FrameBudget metadata (fromInteger (required + priority)) (baseFee + fromInteger (priority `div` gas))
+    fixed byteFloor (toInteger baseFee) blobCharge (fromBE tip))
 frameBudget _ _ _ _ = Nothing
 
 canonical :: Int -> ByteString -> Bool
