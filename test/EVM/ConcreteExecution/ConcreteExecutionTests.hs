@@ -11,12 +11,14 @@ import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.Functor ((<&>))
 import Data.Maybe (fromMaybe, isNothing, mapMaybe)
+import Data.Map qualified as Map
+import Data.Set qualified as Set
 import Data.String.Here
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Tree (flatten)
 import Data.Vector qualified as V
-import Witch (into)
+import Witch (into, unsafeInto)
 
 import EVM.ABI
 import EVM.Assembler (assemble)
@@ -86,6 +88,56 @@ tests = testGroup "Concrete execution tests"
       assertEqual "all four limbs" [1..32] (bytesAt [0..31])
       assertEqual "out-of-range indexes" (replicate 5 0)
         (bytesAt [32, bit 64, bit 128, bit 192, maxBound])
+  , testCase "frame claim encodings and TXPARAM selectors" $ do
+      let fixed = FrameContext (FixedClaims (Set.singleton (0x81a1, 0x12, 0x5a))) params
+          claim = BS.pack [32, 32] <> word256Bytes 0x12 <> word256Bytes 0x5a
+          variable = FrameContext (VariableClaims (Set.singleton (0x81a1, claim))) params
+          params = Map.singleton 0x08 0x5a
+          legacy = BS.pack [0x60, 8, 0xb0, 0x60, 0x12, 0x61, 0x81, 0xa1, 0xb4]
+          copyClaim = BS.pack [0x60, 66, 0x5f, 0x5f, 0x37]
+          lookupClaim = BS.pack [0x60, 66, 0x5f, 0x61, 0x81, 0xa1, 0xb4]
+          run :: Maybe FrameContext -> ByteString -> ByteString -> IO (VM Concrete)
+          run context input code = do
+            let contractWithCode = initialContract (RuntimeCode (ConcreteRuntimeCode code))
+            start <- stToIO $ makeVm $ defaultVMOpts
+              { contract = contractWithCode
+              , calldata = (ConcreteBuf input, [])
+              , frameContext = context
+              , gas = toGas 1000
+              }
+            Effects.runApp $ EVM.Stepper.interpret Fetch.noRpcConcreteFetcher (initTx start)
+              EVM.Stepper.runFully
+          expectStack label expected vm = do
+            case vm.result of
+              Just (VMSuccess _) -> pure ()
+              other -> assertFailure ("expected success, got " <> show other)
+            assertEqual label [Lit expected] vm.state.stack
+
+      disabled <- run Nothing mempty legacy
+      case disabled.result of
+        Just (VMFailure (UnrecognizedOpcode 0xb0)) -> pure ()
+        other -> assertFailure ("expected disabled TXPARAM, got " <> show other)
+      expectStack "fixed claim" 1 =<< run (Just fixed) mempty legacy
+      expectStack "variable claim" 1 =<< run (Just variable) claim (copyClaim <> lookupClaim)
+
+      miss <- run (Just variable) mempty lookupClaim
+      expectStack "missing claim" 0 miss
+      assertEqual "memory expands on miss" 96 miss.state.memorySize
+      assertEqual "three pushes, HASCLAIM and memory expansion" (Just (1000 - 28)) (gasWord miss.state.gas)
+
+      let oversized = BS.pack [0x60, 131, 0x7f] <> BS.replicate 32 0xff <>
+                      BS.pack [0x61, 0x81, 0xa1, 0xb4]
+      invalidLength <- run (Just variable) mempty oversized
+      expectStack "length outside range" 0 invalidLength
+      assertEqual "invalid length skips memory access" 0 invalidLength.state.memorySize
+      assertEqual "only base charge" (Just (1000 - 12)) (gasWord invalidLength.state.gas)
+
+      forM_ [0x05, 0x10, 0x108] $ \selector -> do
+        let code = BS.pack [0x61, unsafeInto (selector `div` 256), unsafeInto (selector `mod` 256), 0xb0]
+        badSelector <- run (Just variable) mempty code
+        case badSelector.result of
+          Just (VMFailure (InvalidFrameParameter actual)) -> assertEqual "invalid selector" selector actual
+          other -> assertFailure ("expected invalid TXPARAM selector, got " <> show other)
   , testGroup "SWAP"
       [ testCase ("SWAP" <> show depth) $ do
           vm :: VM Concrete <- stToIO $ vmForEthrunCreation (BS.singleton (0x8f + depth))

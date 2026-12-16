@@ -35,7 +35,7 @@ import EVM.Effects (Config (..))
 import Control.Monad (unless, when)
 import Control.Monad.ST (ST, RealWorld)
 import Control.Monad.State.Strict (MonadState, State, get, gets, lift, modify', put)
-import Data.Bits (FiniteBits, countLeadingZeros, finiteBitSize)
+import Data.Bits (FiniteBits, bit, countLeadingZeros, finiteBitSize)
 import Data.ByteArray qualified as BA
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
@@ -106,6 +106,7 @@ defaultVMOpts = VMOpts
   , beaconRoot     = 0
   , parentHash     = 0
   , txdataFloorGas = Fees.feeSchedule.g_transaction
+  , frameContext = Nothing
   }
 
 blankState :: VMOps t => ST RealWorld (FrameState t)
@@ -175,6 +176,7 @@ makeVm o = do
       , isCreate = o.create
       , txReversion = Map.fromList ((o.address,o.contract):o.otherContracts)
       , txdataFloorGas = o.txdataFloorGas
+      , frameContext = o.frameContext
       }
     , logs = []
     , traces = Zipper.fromForest []
@@ -883,6 +885,48 @@ exec1 conf = do
                     SymbolicMemory mem -> do
                       assign (#state % #memory) (SymbolicMemory $ copySlice srcOff dstOff sz mem mem)
 
+        OpTxparam -> case vm.tx.frameContext of
+          Nothing -> vmError $ UnrecognizedOpcode 0xb0
+          Just frame -> case stk of
+            param:xs -> burn g_base $ forceConcrete param "TXPARAM selector" $ \selector ->
+              let value = case selector of
+                    0x00 -> Just 0x06
+                    _ | selector `elem` [0x01, 0x02, 0x03, 0x04, 0x07, 0x08, 0x09, 0x0a, 0x0b] ->
+                          Map.lookup selector frame.txParameters
+                      | otherwise -> Nothing
+              in case value of
+                Nothing -> vmError $ InvalidFrameParameter selector
+                Just w -> do
+                  next
+                  assign' (#state % #stack) (Lit w : xs)
+            _ -> underrun
+
+        OpHasclaim -> case vm.tx.frameContext of
+          Nothing -> vmError $ UnrecognizedOpcode 0xb4
+          Just frame -> case stk of
+            Args3 verifier second third xs ->
+              let pushResult found = do
+                    next
+                    assign' (#state % #stack) (Lit (if found then 1 else 0) : xs)
+              in case frame.verifiedClaims of
+                FixedClaims claims -> burn g_verylow $
+                  forceConcrete verifier "HASCLAIM verifier" $ \v ->
+                    forceConcrete2 (second, third) "HASCLAIM key and message" $ \(key, msg) ->
+                      pushResult (v < bit 160 && member (truncateToAddr v, key, msg) claims)
+                VariableClaims claims -> burn g_verylow $
+                  forceConcrete third "HASCLAIM claim length" $ \len ->
+                    if len < 66 || len > 130 then pushResult False
+                    else burn (3 * unsafeInto ((len + 31) `div` 32)) $
+                      forceConcrete second "HASCLAIM memory offset" $ \offset ->
+                        accessLiteralMemoryRange offset len $
+                          forceConcrete verifier "HASCLAIM verifier" $ \v ->
+                            if v >= bit 160 then pushResult False
+                            else do
+                              bytes <- readMemory (Lit offset) (Lit len)
+                              forceConcreteBuf bytes "HASCLAIM claim bytes" $ \claim ->
+                                pushResult (validVariableClaim claim && member (truncateToAddr v, claim) claims)
+            _ -> underrun
+
         OpMstore -> {-# SCC "OpMstore" #-}
           case stk of
             offset:value:xs -> burn g_verylow $ accessStackMemory offset 32 $ do
@@ -1294,6 +1338,11 @@ exec1 conf = do
 
         OpInvalid -> {-# SCC "OpInvalid" #-} vmError $ UnrecognizedOpcode 0xfe
         OpUnknown xxx -> {-# SCC "OpUnknown" #-} vmError $ UnrecognizedOpcode xxx
+
+validVariableClaim :: ByteString -> Bool
+validVariableClaim claim = case BS.unpack (BS.take 2 claim) of
+  [k, m] -> k >= 32 && k <= 64 && m >= 32 && m <= 64 && BS.length claim == 2 + into k + into m
+  _ -> False
 
 transfer :: (VMOps t, ?conf::Config) => Expr EAddr -> Expr EAddr -> Expr EWord -> EVM t ()
 transfer _ _ (Lit 0) = pure ()

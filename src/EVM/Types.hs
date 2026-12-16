@@ -604,6 +604,7 @@ getNonError _ = internalError "getRight on a Left"
 data EvmError
   = BalanceTooLow (Expr EWord) (Expr EWord)
   | UnrecognizedOpcode Word8
+  | InvalidFrameParameter W256
   | SelfDestruction
   | StackUnderrun
   | BadJumpDestination
@@ -642,6 +643,7 @@ evmErrToString = \case
   ReturnDataOutOfBounds   -> "Return data out of bounds"
   IllegalOverflow         -> "Gas uint64 overflow"
   UnrecognizedOpcode op   -> "Invalid opcode: 0x" <> showHex op ""
+  InvalidFrameParameter p -> "Invalid frame parameter: " <> show p
   NonceOverflow           -> "Nonce uint64 overflow"
   StackUnderrun           -> "Stack underflow"
   StackLimitExceeded      -> "Stack limit reached"
@@ -994,6 +996,20 @@ instance Show (Memory t) where
 
 type MutableMemory = STVector RealWorld Word8
 
+-- | Claims resolved by the transaction host after it has verified their proof frames.
+-- Fixed claims hold (verifier, key, message). Variable claims contain their length bytes.
+data VerifiedClaims
+  = FixedClaims (Set (Addr, W256, W256))
+  | VariableClaims (Set (Addr, ByteString))
+  deriving (Show)
+
+-- | Metadata for the current transaction frame, shared with its nested calls.
+data FrameContext = FrameContext
+  { verifiedClaims :: VerifiedClaims
+  , txParameters :: Map W256 W256
+  }
+  deriving (Show)
+
 -- | The state that spans a whole transaction
 data TxState = TxState
   { gasprice    :: W256
@@ -1005,6 +1021,7 @@ data TxState = TxState
   , subState    :: SubState
   , isCreate    :: Bool
   , txReversion :: Map (Expr EAddr) Contract
+  , frameContext :: Maybe FrameContext
   , txdataFloorGas :: Word64
   }
   deriving (Show)
@@ -1215,6 +1232,7 @@ data VMOpts (t :: VMType) = VMOpts
   , beaconRoot :: W256
   , parentHash :: W256      -- EIP-2935 parent block hash
   , txdataFloorGas :: Word64
+  , frameContext :: Maybe FrameContext
   }
 
 deriving instance Show (VMOpts Symbolic)
@@ -1297,6 +1315,8 @@ data GenericOp a
   | OpMsize
   | OpGas
   | OpJumpdest
+  | OpTxparam
+  | OpHasclaim
   | OpCreate
   | OpCall
   | OpStaticcall

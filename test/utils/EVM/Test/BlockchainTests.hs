@@ -480,6 +480,7 @@ fromBlockchainCase' block tx preState postState =
        , beaconRoot     = block.beaconRoot
        , parentHash     = block.parentHash
        , txdataFloorGas = txdataFloorGas feeSchedule tx
+       , frameContext = Nothing
        })
       checkState
       postState

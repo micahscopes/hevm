@@ -161,6 +161,8 @@ intToOpName a =
     0xa3 -> "LOG3"
     0xa4 -> "LOG4"
     --
+    0xb0 -> "TXPARAM"
+    0xb4 -> "HASCLAIM"
     0xf0 -> "CREATE"
     0xf1 -> "CALL"
     0xf2 -> "CALLCODE"
@@ -247,6 +249,8 @@ opString (i, o) = let showPc x | x < 0x10 = '0' : showHex x ""
   OpMsize -> "MSIZE"
   OpGas -> "GAS"
   OpJumpdest -> "JUMPDEST"
+  OpTxparam -> "TXPARAM"
+  OpHasclaim -> "HASCLAIM"
   OpCreate -> "CREATE"
   OpCall -> "CALL"
   OpStaticcall -> "STATICCALL"
@@ -344,6 +348,8 @@ getOp x = case x of
   0x5d -> OpTstore
   0x5e -> OpMcopy
   0x5f -> OpPush0
+  0xb0 -> OpTxparam
+  0xb4 -> OpHasclaim
   0xf0 -> OpCreate
   0xf1 -> OpCall
   0xf2 -> OpCallcode
