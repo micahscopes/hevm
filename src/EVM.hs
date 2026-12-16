@@ -165,10 +165,8 @@ makeVm o = do
   pure $ setEIP2935Storage o $ setEIP4788Storage o $ VM
     { result = case o.frameContext of
         Nothing -> Nothing
-        Just frame -> case frame.transactionFrames V.!? frame.currentFrameIndex of
-          Nothing -> Just (VMFailure InvalidFrameContext)
-          Just FrameInfo{frameInput = ProofInput _} -> Just (VMFailure InvalidFrameContext)
-          _ -> Nothing
+        Just frame | validFrameContext frame -> Nothing
+                   | otherwise -> Just (VMFailure InvalidFrameContext)
     , frames = mempty
     , tx = TxState
       { gasprice = o.gasprice
@@ -1389,6 +1387,34 @@ paddedInputWord input offset = case toWord64 offset of
   Just start | start < fromIntegral (BS.length input) ->
     word $ padRight 32 $ BS.take 32 $ BS.drop (fromIntegral start) input
   _ -> 0
+
+-- Check metadata before any frame can read it. The host supplies verified proofs.
+validFrameContext :: TransactionFrameContext -> Bool
+validFrameContext context =
+  V.length frames <= 64 && case frames V.!? context.currentFrameIndex of
+    Nothing -> False
+    Just FrameInfo{frameInput = ProofInput _} -> False
+    Just _ -> valid True False (V.toList frames)
+  where
+    frames = context.transactionFrames
+    valid _ inBatch [] = not inBatch
+    valid proofPrefix inBatch (info:rest) =
+      let approval = info.frameFlags .&. 3 /= 0
+          batchNext = info.frameFlags .&. 4 /= 0
+          verify = case info.frameInput of
+            VerifyInput _ -> True
+            _ -> False
+          validMode = case info.frameInput of
+            ProofInput _ -> proofPrefix && info.frameFlags == 0 && info.frameStateGasLimit == 0 && info.frameValue == 0
+            SenderInput _ -> True
+            _ -> info.frameValue == 0
+          nextPrefix = case info.frameInput of
+            ProofInput _ -> True
+            _ -> False
+      in info.frameFlags < 8 && validMode
+         && not (context.verifyOnlyApproval && approval && not verify)
+         && not ((inBatch || batchNext) && (approval || verify))
+         && valid nextPrefix batchNext rest
 
 frameInfoAt :: TransactionFrameContext -> W256 -> Maybe FrameInfo
 frameInfoAt frame index

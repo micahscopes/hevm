@@ -74,7 +74,7 @@ executeSingleCallVM src name func args = setupAndRunCall src name func args EVM.
 
 frameWithClaims :: VerifiedClaims -> Map.Map W256 W256 -> TransactionFrameContext
 frameWithClaims claims parameters = TransactionFrameContext claims parameters
-  (V.singleton (FrameInfo 0 0 0 0 0 (VerifyInput mempty) Nothing)) 0
+  (V.singleton (FrameInfo 0 0 0 0 0 (VerifyInput mempty) Nothing)) 0 False
 
 runFrameCode :: Maybe TransactionFrameContext -> ByteString -> ByteString -> IO (VM Concrete)
 runFrameCode context input code = do
@@ -197,10 +197,26 @@ tests = testGroup "Concrete execution tests"
           signingHash = 0x3cde9d5eea3a052b4ad849a32c94c9f169778df2d0a101e232716b49d662d2fd
       runAccount signingHash 1
       runAccount (signingHash `xor` 1) 0
+  , testCase "frame approval scope" $ do
+      let first = FrameInfo 0 0 0 3 0 (VerifyInput mempty) Nothing
+          sender = FrameInfo 0 0 0 1 0 (SenderInput mempty) Nothing
+          run restricted later = do
+            let context = TransactionFrameContext (WideClaims mempty 1) (Map.singleton 8 0)
+                  (V.fromList [first, later]) 0 restricted
+            vm <- runFrameCode (Just context) mempty (hex "00")
+            case vm.result of
+              Just (VMSuccess _) -> pure True
+              Just (VMFailure InvalidFrameContext) -> pure False
+              other -> assertFailure ("unexpected frame result " <> show other)
+      assertEqual "legacy payment" True =<< run False sender
+      assertEqual "later payment" False =<< run True sender
+      assertEqual "VERIFY approval" True =<< run True (sender { frameFlags = 0 })
+      assertEqual "unfinished batch" False =<< run True (sender { frameFlags = 4 })
+      assertEqual "late proof" False =<< run True (sender { frameFlags = 0, frameInput = ProofInput 130 })
   , testCase "frame data and receipts" $ do
       let proof = FrameInfo 0 0 0 0 0 (ProofInput 130) (Just (FrameReceipt 1 42 0))
           current = FrameInfo 0 0 0 0 0 (VerifyInput (hex "010203")) Nothing
-          context = TransactionFrameContext (FixedClaims mempty) mempty (V.fromList [proof, current]) 1
+          context = TransactionFrameContext (FixedClaims mempty) mempty (V.fromList [proof, current]) 1 False
           run = runFrameCode (Just context) mempty . hex
           expectOutput expected vm = case vm.result of
             Just (VMSuccess (ConcreteBuf actual)) -> assertEqual "frame data or parameter" (word256Bytes expected) actual

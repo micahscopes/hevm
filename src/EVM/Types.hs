@@ -1039,6 +1039,7 @@ data TransactionFrameContext = TransactionFrameContext
   , txParameters :: Map W256 W256
   , transactionFrames :: V.Vector FrameInfo
   , currentFrameIndex :: Int
+  , verifyOnlyApproval :: Bool  -- ^ EIPs #12907 restricts approval flags to VERIFY.
   }
   deriving (Show)
 
